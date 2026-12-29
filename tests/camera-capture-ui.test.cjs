@@ -83,16 +83,20 @@ test('DeskLens merges WebRTC and system ffmpeg devices', () => {
   assert.match(cameraJs, /stop\(\)/);
 });
 
-test('native preview sessions start, poll frames, and stop cleanly', () => {
+test('native preview sessions stream frames with fallback and stop cleanly on stop/pagehide', () => {
   assert.match(indexHtml, /id="nativePreview"/);
   assert.match(cameraJs, /startNativePreview/);
   assert.match(cameraJs, /stop/);
+  assert.match(cameraJs, /stopForUnload/);
   assert.match(cameraJs, /\/api\/native-preview\/start/);
+  assert.match(cameraJs, /\/api\/native-preview\/stream/);
   assert.match(cameraJs, /\/api\/native-preview\/frame/);
   assert.match(cameraJs, /\/api\/native-preview\/stop/);
+  assert.match(cameraJs, /createMultipartJpegParser/);
   assert.match(cameraJs, /nativeRefreshTimer/);
   assert.match(cameraJs, /nativePreview\.src/);
   assert.match(cameraJs, /drawImage\(\s*src\.element/);
+  assert.match(appJs, /addEventListener\('pagehide'/);
   assert.match(stylesCss, /\.preview-wrap video,\s*\.preview-wrap \.native-preview/);
   assert.match(stylesCss, /\[hidden\]/);
 });

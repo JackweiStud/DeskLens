@@ -3,6 +3,8 @@
   const DEFAULT_SOURCE_WIDTH = 1600;
   const DEFAULT_SOURCE_HEIGHT = 1200;
   const ZOOM_STEP = 0.25;
+  const NATIVE_POLL_FALLBACK_INTERVAL_MS = 66;
+  const MAX_MULTIPART_BUFFER_BYTES = 8 * 1024 * 1024;
 
   const state = {
     stream: null,
@@ -13,11 +15,16 @@
     connectionStatus: 'idle',     // 'idle' | 'connecting' | 'live' | 'disconnected' | 'error'
     firstFrameReady: false,
 
+    sessionGeneration: 0,
     nativeSessionId: '',
     nativeGeneration: 0,
+    nativeTransportMode: 'idle',  // 'idle' | 'stream' | 'poll-fallback'
     nativeFrameLoading: false,
     nativeRefreshTimer: null,
     nativeObjectUrl: '',
+    nativeInFlightUrl: '',
+    nativeFrameSeq: 0,
+    nativeDroppedFrames: 0,
 
     syntheticSource: null,        // Optional synthetic canvas/img for automated fixture tests
 
@@ -50,6 +57,268 @@
   };
 
   let softwareAdjustments = CaptureEffects.normalizeSoftwareAdjustments();
+  let transitionChain = Promise.resolve();
+  let activeAbortController = null;
+  let activeTrackCleanup = null;
+  let pendingNativeFrame = null;
+
+  function makeAbortError() {
+    const err = new Error('Operation aborted');
+    err.name = 'AbortError';
+    return err;
+  }
+
+  function isAbortError(err) {
+    return Boolean(err && (err.name === 'AbortError' || err.code === 20));
+  }
+
+  function createAbortControllerSafe() {
+    if (typeof AbortController === 'function') {
+      return new AbortController();
+    }
+    const listeners = [];
+    const signal = {
+      aborted: false,
+      addEventListener(type, fn) {
+        if (type === 'abort') listeners.push(fn);
+      },
+      removeEventListener(type, fn) {
+        if (type !== 'abort') return;
+        const idx = listeners.indexOf(fn);
+        if (idx >= 0) listeners.splice(idx, 1);
+      },
+    };
+    return {
+      signal,
+      abort() {
+        if (signal.aborted) return;
+        signal.aborted = true;
+        listeners.splice(0).forEach((fn) => {
+          try { fn(); } catch (_) {}
+        });
+      },
+    };
+  }
+
+  function bumpGeneration() {
+    const prevAbort = activeAbortController;
+    activeAbortController = null;
+    state.sessionGeneration += 1;
+    state.nativeGeneration = state.sessionGeneration;
+    if (prevAbort) {
+      try { prevAbort.abort(); } catch (_) {}
+    }
+    return state.sessionGeneration;
+  }
+
+  function enqueueTransition(task) {
+    const next = transitionChain.then(task, task);
+    transitionChain = next.catch(() => {});
+    return next;
+  }
+
+  function raceWithAbort(promise, signal, onLateResolve) {
+    if (signal && signal.aborted) {
+      promise.then((value) => {
+        if (onLateResolve) onLateResolve(value);
+      }).catch(() => {});
+      return Promise.reject(makeAbortError());
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        reject(makeAbortError());
+      };
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      promise.then(
+        (value) => {
+          if (signal) signal.removeEventListener('abort', onAbort);
+          if (settled) {
+            if (onLateResolve) onLateResolve(value);
+            return;
+          }
+          settled = true;
+          resolve(value);
+        },
+        (err) => {
+          if (signal) signal.removeEventListener('abort', onAbort);
+          if (settled) return;
+          settled = true;
+          reject(err);
+        }
+      );
+    });
+  }
+
+  function stopMediaStreamTracks(stream) {
+    if (!stream || typeof stream.getTracks !== 'function') return;
+    stream.getTracks().forEach((track) => {
+      try { track.stop(); } catch (_) {}
+    });
+  }
+
+  function sendStopNativeSession(sessionId, { useBeacon = false } = {}) {
+    if (!sessionId) return;
+    const payload = JSON.stringify({ sessionId });
+    if (
+      useBeacon
+      && typeof navigator !== 'undefined'
+      && typeof navigator.sendBeacon === 'function'
+      && typeof Blob === 'function'
+    ) {
+      try {
+        const sent = navigator.sendBeacon(
+          '/api/native-preview/stop',
+          new Blob([payload], { type: 'application/json' })
+        );
+        if (sent) return;
+      } catch (_) {}
+    }
+    if (typeof fetch === 'function') {
+      fetch('/api/native-preview/stop', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: payload,
+        keepalive: Boolean(useBeacon),
+      }).catch(() => {});
+    }
+  }
+
+  function revokeUrlSafe(url) {
+    if (!url) return;
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      try { URL.revokeObjectURL(url); } catch (_) {}
+    }
+  }
+
+  function indexOfBytes(haystack, needle, fromIndex = 0) {
+    const max = haystack.length - needle.length;
+    for (let i = Math.max(0, fromIndex); i <= max; i++) {
+      let matched = true;
+      for (let j = 0; j < needle.length; j++) {
+        if (haystack[i + j] !== needle[j]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) return i;
+    }
+    return -1;
+  }
+
+  function decodeAscii(bytes, start, end) {
+    let out = '';
+    for (let i = start; i < end; i++) {
+      out += String.fromCharCode(bytes[i]);
+    }
+    return out;
+  }
+
+  function isValidJpegBytes(bytes) {
+    return (
+      bytes
+      && bytes.length >= 4
+      && bytes[0] === 0xff
+      && bytes[1] === 0xd8
+      && bytes[bytes.length - 2] === 0xff
+      && bytes[bytes.length - 1] === 0xd9
+    );
+  }
+
+  function createMultipartJpegParser({ maxBufferBytes = MAX_MULTIPART_BUFFER_BYTES } = {}) {
+    const CRLFCRLF = new Uint8Array([13, 10, 13, 10]);
+    const SOI = new Uint8Array([0xff, 0xd8]);
+    const EOI = new Uint8Array([0xff, 0xd9]);
+    let buffer = new Uint8Array(0);
+
+    function append(chunk) {
+      if (!chunk || chunk.length === 0) return;
+      if (buffer.length === 0) {
+        buffer = chunk.slice();
+        return;
+      }
+      const merged = new Uint8Array(buffer.length + chunk.length);
+      merged.set(buffer, 0);
+      merged.set(chunk, buffer.length);
+      buffer = merged;
+    }
+
+    function push(chunk) {
+      if (chunk && chunk.length > 0) {
+        const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+        append(bytes);
+      }
+
+      const frames = [];
+      while (buffer.length > 0) {
+        const headerEnd = indexOfBytes(buffer, CRLFCRLF, 0);
+        if (headerEnd === -1) {
+          if (buffer.length > maxBufferBytes) {
+            buffer = new Uint8Array(0);
+          }
+          break;
+        }
+
+        const headerText = decodeAscii(buffer, 0, headerEnd);
+        const bodyStart = headerEnd + 4;
+        const lengthMatch = /content-length:\s*(\d+)/i.exec(headerText);
+
+        if (lengthMatch) {
+          const contentLength = Number(lengthMatch[1]);
+          if (!Number.isInteger(contentLength) || contentLength <= 0 || contentLength > maxBufferBytes) {
+            buffer = buffer.slice(bodyStart);
+            continue;
+          }
+          if (buffer.length < bodyStart + contentLength) {
+            break;
+          }
+          const frameBytes = buffer.slice(bodyStart, bodyStart + contentLength);
+          let nextOffset = bodyStart + contentLength;
+          if (buffer[nextOffset] === 13 && buffer[nextOffset + 1] === 10) {
+            nextOffset += 2;
+          }
+          buffer = buffer.slice(nextOffset);
+          if (isValidJpegBytes(frameBytes)) {
+            frames.push(frameBytes);
+          }
+          continue;
+        }
+
+        // Fallback if a multipart server omits Content-Length
+        const soi = indexOfBytes(buffer, SOI, bodyStart);
+        if (soi === -1) {
+          if (buffer.length > maxBufferBytes) {
+            buffer = new Uint8Array(0);
+          }
+          break;
+        }
+        const eoi = indexOfBytes(buffer, EOI, soi + 2);
+        if (eoi === -1) {
+          if (buffer.length > maxBufferBytes) {
+            buffer = new Uint8Array(0);
+          }
+          break;
+        }
+        const frameBytes = buffer.slice(soi, eoi + 2);
+        buffer = buffer.slice(eoi + 2);
+        if (isValidJpegBytes(frameBytes)) {
+          frames.push(frameBytes);
+        }
+      }
+
+      return frames;
+    }
+
+    function reset() {
+      buffer = new Uint8Array(0);
+    }
+
+    return { push, reset };
+  }
 
   const numericControls = [
     { key: 'zoom', labelKey: 'hw.zoom' },
@@ -580,31 +849,41 @@
     }
   }
 
-  async function start() {
-    await stop({ silent: true });
+  function start() {
+    const gen = bumpGeneration();
+    const abortController = createAbortControllerSafe();
+    activeAbortController = abortController;
 
-    const selectedOption = UI.elements.deviceSelect && UI.elements.deviceSelect.selectedOptions[0];
-    if (!selectedOption || !selectedOption.value) {
-      UI.setStatus(UI.t('status.pickCamera'), 'warn');
-      UI.showToast(UI.t('status.pickCamera'), 'error');
-      return;
-    }
+    return enqueueTransition(async () => {
+      if (gen !== state.sessionGeneration) return;
+      teardownActiveSession({ silent: true, preserveStatus: true, nextStatus: 'idle' });
+      if (gen !== state.sessionGeneration) return;
 
-    const value = selectedOption.value;
-    state.currentDeviceLabel = selectedOption.dataset.label || selectedOption.textContent || 'Unknown Camera';
+      const selectedOption = UI.elements.deviceSelect && UI.elements.deviceSelect.selectedOptions[0];
+      if (!selectedOption || !selectedOption.value) {
+        setConnectionStatus('idle', { firstFrameReady: false });
+        UI.setStatus(UI.t('status.pickCamera'), 'warn');
+        UI.showToast(UI.t('status.pickCamera'), 'error');
+        return;
+      }
 
-    if (value.startsWith('webrtc:')) {
-      state.currentDeviceType = 'webrtc';
-      state.currentDeviceId = value.replace('webrtc:', '');
-      await startWebRTC(state.currentDeviceId);
-    } else if (value.startsWith('native:')) {
-      state.currentDeviceType = 'native';
-      state.currentDeviceId = value.replace('native:', '');
-      await startNativePreview(Number(state.currentDeviceId));
-    }
+      const value = selectedOption.value;
+      state.currentDeviceLabel = selectedOption.dataset.label || selectedOption.textContent || 'Unknown Camera';
+
+      if (value.startsWith('webrtc:')) {
+        state.currentDeviceType = 'webrtc';
+        state.currentDeviceId = value.replace('webrtc:', '');
+        await startWebRTC(state.currentDeviceId, gen, abortController.signal);
+      } else if (value.startsWith('native:')) {
+        state.currentDeviceType = 'native';
+        state.currentDeviceId = value.replace('native:', '');
+        await startNativePreview(Number(state.currentDeviceId), gen, abortController.signal);
+      }
+    });
   }
 
-  async function startWebRTC(deviceId) {
+  async function startWebRTC(deviceId, gen, signal) {
+    if (gen !== state.sessionGeneration || signal.aborted) return;
     setConnectionStatus('connecting', { firstFrameReady: false });
     UI.setStatus(UI.t('status.webrtcConnecting', { label: state.currentDeviceLabel }));
     try {
@@ -616,23 +895,43 @@
         audio: false,
       };
 
-      state.stream = await navigator.mediaDevices.getUserMedia(constraints);
-      const [track] = state.stream.getVideoTracks();
+      const stream = await raceWithAbort(
+        navigator.mediaDevices.getUserMedia(constraints),
+        signal,
+        (lateStream) => stopMediaStreamTracks(lateStream)
+      );
+
+      if (gen !== state.sessionGeneration || signal.aborted) {
+        stopMediaStreamTracks(stream);
+        return;
+      }
+
+      const [track] = stream.getVideoTracks();
+      if (!track) {
+        stopMediaStreamTracks(stream);
+        throw new Error('No video track available');
+      }
+
+      state.stream = stream;
       state.activeTrack = track;
 
-      // Refresh device labels if previously unauthorized, without stopping the live stream
-      if (track && track.label) {
+      // Refresh device labels if previously unauthorized, without stopping or switching the live stream
+      if (track.label) {
         state.currentDeviceLabel = track.label;
       }
       detectDevices({ silent: true }).catch(() => {});
 
       // Explicit disconnect handling (never silently switch cameras)
-      if (track) {
-        track.addEventListener('ended', () => {
-          if (state.activeTrack !== track) return;
-          handleUnexpectedDisconnect(UI.t('status.disconnected', { label: state.currentDeviceLabel }));
-        });
-      }
+      const onTrackEnded = () => {
+        if (gen !== state.sessionGeneration || state.activeTrack !== track) return;
+        handleUnexpectedDisconnect(UI.t('status.disconnected', { label: state.currentDeviceLabel }), gen);
+      };
+      track.addEventListener('ended', onTrackEnded);
+      activeTrackCleanup = () => {
+        if (typeof track.removeEventListener === 'function') {
+          track.removeEventListener('ended', onTrackEnded);
+        }
+      };
 
       UI.elements.preview.srcObject = state.stream;
       UI.elements.preview.hidden = false;
@@ -640,7 +939,7 @@
       if (UI.elements.resolutionMode) UI.elements.resolutionMode.disabled = false;
 
       const onFirstFrame = async () => {
-        if (state.activeTrack !== track) return;
+        if (gen !== state.sessionGeneration || state.activeTrack !== track || state.firstFrameReady) return;
         const w = UI.elements.preview.videoWidth || 0;
         const h = UI.elements.preview.videoHeight || 0;
         if (w <= 0 || h <= 0) return;
@@ -648,6 +947,7 @@
         state.sourceWidth = w;
         state.sourceHeight = h;
         await applyPreferredHardwareDefaults(track);
+        if (gen !== state.sessionGeneration || state.activeTrack !== track) return;
         updateActualResolution();
         renderAdjustmentPanels(track);
         setConnectionStatus('live', { firstFrameReady: true });
@@ -657,97 +957,310 @@
 
       UI.elements.preview.onloadeddata = onFirstFrame;
       UI.elements.preview.onresize = () => {
-        if (state.activeTrack !== track) return;
+        if (gen !== state.sessionGeneration || state.activeTrack !== track) return;
         updateActualResolution();
         applyViewTransform();
+      };
+      UI.elements.preview.onerror = () => {
+        if (gen !== state.sessionGeneration || state.activeTrack !== track) return;
+        handleSessionError(UI.t('status.webrtcFailed', { message: 'Video playback error' }), gen);
       };
       if (UI.elements.preview.readyState >= 2 && UI.elements.preview.videoWidth > 0) {
         await onFirstFrame();
       }
     } catch (err) {
-      setConnectionStatus('error', { firstFrameReady: false });
+      if (gen !== state.sessionGeneration || signal.aborted || isAbortError(err)) return;
       UI.setStatus(UI.t('status.webrtcFailed', { message: err.message }), 'error');
       UI.showToast(UI.t('status.webrtcFailed', { message: err.message }), 'error');
-      await stop({ silent: true, preserveStatus: true });
+      teardownActiveSession({ silent: true, preserveStatus: true, nextStatus: 'error' });
     }
   }
 
-  async function startNativePreview(deviceIndex) {
-    const gen = ++state.nativeGeneration;
+  function enqueueNativeFrame(gen, frameBytes) {
+    if (gen !== state.sessionGeneration || state.currentDeviceType !== 'native') return;
+    if (state.nativeFrameLoading) {
+      if (pendingNativeFrame) {
+        state.nativeDroppedFrames += 1;
+      }
+      pendingNativeFrame = frameBytes;
+      return;
+    }
+    displayNativeFrame(gen, frameBytes);
+  }
+
+  function displayNativeFrame(gen, frameBytes) {
+    if (gen !== state.sessionGeneration || state.currentDeviceType !== 'native') return;
+    if (!UI.elements.nativePreview) return;
+
+    state.nativeFrameLoading = true;
+    const blob = frameBytes instanceof Blob
+      ? frameBytes
+      : new Blob([frameBytes], { type: 'image/jpeg' });
+    const nextUrl = URL.createObjectURL(blob);
+    state.nativeInFlightUrl = nextUrl;
+
+    const finishFrameAttempt = () => {
+      state.nativeFrameLoading = false;
+      if (gen !== state.sessionGeneration || state.currentDeviceType !== 'native') {
+        pendingNativeFrame = null;
+        return;
+      }
+      if (pendingNativeFrame) {
+        const queued = pendingNativeFrame;
+        pendingNativeFrame = null;
+        displayNativeFrame(gen, queued);
+      }
+    };
+
+    UI.elements.nativePreview.onload = () => {
+      if (
+        gen !== state.sessionGeneration
+        || state.currentDeviceType !== 'native'
+        || state.nativeInFlightUrl !== nextUrl
+      ) {
+        revokeUrlSafe(nextUrl);
+        return;
+      }
+
+      const previousUrl = state.nativeObjectUrl;
+      state.nativeObjectUrl = nextUrl;
+      state.nativeInFlightUrl = '';
+      if (previousUrl && previousUrl !== nextUrl) {
+        revokeUrlSafe(previousUrl);
+      }
+
+      state.nativeFrameSeq += 1;
+      const w = UI.elements.nativePreview.naturalWidth || 0;
+      const h = UI.elements.nativePreview.naturalHeight || 0;
+      if (w > 0 && h > 0) {
+        const wasReady = state.firstFrameReady;
+        const sizeChanged = state.sourceWidth !== w || state.sourceHeight !== h;
+        state.sourceWidth = w;
+        state.sourceHeight = h;
+
+        if (!wasReady) {
+          setConnectionStatus('live', { firstFrameReady: true });
+          UI.setStatus(UI.t('status.nativeStarted', { label: state.currentDeviceLabel }), 'ok');
+        }
+        if (sizeChanged || !wasReady) {
+          updateActualResolution();
+          applyViewTransform();
+        }
+      }
+
+      finishFrameAttempt();
+    };
+
+    UI.elements.nativePreview.onerror = () => {
+      revokeUrlSafe(nextUrl);
+      if (state.nativeInFlightUrl === nextUrl) {
+        state.nativeInFlightUrl = '';
+      }
+      finishFrameAttempt();
+    };
+
+    UI.elements.nativePreview.src = nextUrl;
+  }
+
+  function startNativePollFallback(gen, sessionId, signal) {
+    if (gen !== state.sessionGeneration || signal.aborted) return;
+    state.nativeTransportMode = 'poll-fallback';
+    UI.log('Native frame stream unavailable; falling back to bounded /api/native-preview/frame polling', 'warn');
+
+    let inFlight = false;
+    const pollOnce = async () => {
+      if (
+        inFlight
+        || gen !== state.sessionGeneration
+        || signal.aborted
+        || state.currentDeviceType !== 'native'
+        || state.nativeSessionId !== sessionId
+      ) {
+        return;
+      }
+      inFlight = true;
+      try {
+        const res = await fetch(
+          `/api/native-preview/frame?sessionId=${encodeURIComponent(sessionId)}&t=${Date.now()}`,
+          { cache: 'no-store', signal }
+        );
+        if (gen !== state.sessionGeneration || signal.aborted) return;
+        if (res.status === 404 || res.status === 410) {
+          handleUnexpectedDisconnect(UI.t('status.disconnected', { label: state.currentDeviceLabel }), gen);
+          return;
+        }
+        if (res.status === 425) return;
+        if (!res.ok) {
+          handleSessionError(UI.t('status.nativeFailed', { message: `HTTP ${res.status}` }), gen);
+          return;
+        }
+        const blob = await res.blob();
+        if (gen !== state.sessionGeneration || signal.aborted) return;
+        enqueueNativeFrame(gen, blob);
+      } catch (err) {
+        if (gen !== state.sessionGeneration || signal.aborted || isAbortError(err)) return;
+        handleSessionError(UI.t('status.nativeFailed', { message: err.message }), gen);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    state.nativeRefreshTimer = setInterval(pollOnce, NATIVE_POLL_FALLBACK_INTERVAL_MS);
+    pollOnce();
+  }
+
+  async function consumeNativeStream(gen, sessionId, streamUrl, signal) {
+    if (gen !== state.sessionGeneration || signal.aborted) return;
+    state.nativeTransportMode = 'stream';
+
+    let reader = null;
+    try {
+      const res = await fetch(streamUrl, { cache: 'no-store', signal });
+      if (gen !== state.sessionGeneration || signal.aborted) return;
+
+      if (res.status === 404 || res.status === 410) {
+        handleUnexpectedDisconnect(UI.t('status.disconnected', { label: state.currentDeviceLabel }), gen);
+        return;
+      }
+      if (
+        res.status === 405
+        || res.status === 501
+        || !res.body
+        || typeof res.body.getReader !== 'function'
+      ) {
+        startNativePollFallback(gen, sessionId, signal);
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+
+      const parser = createMultipartJpegParser();
+      reader = res.body.getReader();
+
+      while (true) {
+        const result = await reader.read();
+        if (gen !== state.sessionGeneration || signal.aborted) {
+          try { reader.cancel(); } catch (_) {}
+          return;
+        }
+        if (result.done) {
+          handleUnexpectedDisconnect(UI.t('status.disconnected', { label: state.currentDeviceLabel }), gen);
+          return;
+        }
+        if (result.value && result.value.length > 0) {
+          const frames = parser.push(result.value);
+          if (frames.length > 0) {
+            if (frames.length > 1) {
+              state.nativeDroppedFrames += frames.length - 1;
+            }
+            enqueueNativeFrame(gen, frames[frames.length - 1]);
+          }
+        }
+      }
+    } catch (err) {
+      if (reader) {
+        try { reader.cancel(); } catch (_) {}
+      }
+      if (gen !== state.sessionGeneration || signal.aborted || isAbortError(err)) return;
+      handleSessionError(UI.t('status.nativeFailed', { message: err.message }), gen);
+    }
+  }
+
+  async function startNativePreview(deviceIndex, gen, signal) {
+    if (gen !== state.sessionGeneration || signal.aborted) return;
     setConnectionStatus('connecting', { firstFrameReady: false });
     UI.setStatus(UI.t('status.nativeConnecting', { label: state.currentDeviceLabel }));
     try {
       if (UI.elements.resolutionMode) UI.elements.resolutionMode.disabled = true;
 
-      const response = await fetch('/api/native-preview/start', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          deviceIndex,
-          deviceLabel: state.currentDeviceLabel,
+      const response = await raceWithAbort(
+        fetch('/api/native-preview/start', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            deviceIndex,
+            deviceLabel: state.currentDeviceLabel,
+          }),
+          signal,
         }),
-      });
+        signal,
+        async (lateResponse) => {
+          try {
+            if (lateResponse && lateResponse.ok) {
+              const lateData = await lateResponse.json();
+              if (lateData && lateData.sessionId) {
+                sendStopNativeSession(lateData.sessionId);
+              }
+            }
+          } catch (_) {}
+        }
+      );
+
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || UI.t('error.nativeSession'));
-      if (gen !== state.nativeGeneration) return;
+
+      if (gen !== state.sessionGeneration || signal.aborted) {
+        if (data && data.sessionId) sendStopNativeSession(data.sessionId);
+        return;
+      }
 
       state.nativeSessionId = data.sessionId;
+      state.nativeFrameSeq = 0;
+      state.nativeDroppedFrames = 0;
       UI.elements.preview.hidden = true;
       UI.elements.nativePreview.hidden = false;
 
       // Render software quality panel (native ffmpeg does not expose WebRTC hardware capabilities)
       renderAdjustmentPanels(null);
 
-      UI.elements.nativePreview.onload = () => {
-        if (gen !== state.nativeGeneration || state.currentDeviceType !== 'native') return;
-        const w = UI.elements.nativePreview.naturalWidth || 0;
-        const h = UI.elements.nativePreview.naturalHeight || 0;
-        if (w <= 0 || h <= 0) return;
+      const streamUrl = data.streamUrl
+        || `/api/native-preview/stream?sessionId=${encodeURIComponent(data.sessionId)}`;
 
-        const sizeChanged = state.sourceWidth !== w || state.sourceHeight !== h;
-        state.sourceWidth = w;
-        state.sourceHeight = h;
-
-        if (!state.firstFrameReady) {
-          setConnectionStatus('live', { firstFrameReady: true });
-          UI.setStatus(UI.t('status.nativeStarted', { label: state.currentDeviceLabel }), 'ok');
-        }
-        if (sizeChanged || !state.firstFrameReady) {
-          updateActualResolution();
-          applyViewTransform();
-        }
-      };
-
-      // Phase B will replace 200ms frame polling with lower-overhead streaming & lifecycle hardening
-      state.nativeRefreshTimer = setInterval(() => refreshNativeFrame(gen), 200);
-      refreshNativeFrame(gen);
+      // Start bounded latest-frame push stream asynchronously (does not block serialized start completion)
+      consumeNativeStream(gen, data.sessionId, streamUrl, signal);
     } catch (err) {
-      setConnectionStatus('error', { firstFrameReady: false });
+      if (gen !== state.sessionGeneration || signal.aborted || isAbortError(err)) return;
       UI.setStatus(UI.t('status.nativeFailed', { message: err.message }), 'error');
       UI.showToast(UI.t('status.nativeFailed', { message: err.message }), 'error');
-      await stop({ silent: true, preserveStatus: true });
+      teardownActiveSession({ silent: true, preserveStatus: true, nextStatus: 'error' });
     }
   }
 
-  function handleUnexpectedDisconnect(message) {
+  function handleUnexpectedDisconnect(message, expectedGen) {
+    if (expectedGen !== undefined && expectedGen !== state.sessionGeneration) return;
     UI.setStatus(message, 'error');
     UI.showToast(message, 'error');
     stop({ silent: true, preserveStatus: true, nextStatus: 'disconnected' });
   }
 
-  async function stop({ silent = false, preserveStatus = false, nextStatus = 'idle' } = {}) {
-    if (!silent) UI.log(UI.t('log.stopping'));
+  function handleSessionError(message, expectedGen) {
+    if (expectedGen !== undefined && expectedGen !== state.sessionGeneration) return;
+    UI.setStatus(message, 'error');
+    UI.showToast(message, 'error');
+    stop({ silent: true, preserveStatus: true, nextStatus: 'error' });
+  }
 
-    state.nativeGeneration++;
+  function teardownActiveSession({
+    silent = false,
+    preserveStatus = false,
+    nextStatus = 'idle',
+    useBeacon = false,
+  } = {}) {
+    if (activeTrackCleanup) {
+      try { activeTrackCleanup(); } catch (_) {}
+      activeTrackCleanup = null;
+    }
 
     if (state.stream) {
-      state.stream.getTracks().forEach((t) => t.stop());
+      stopMediaStreamTracks(state.stream);
     }
     state.stream = null;
     state.activeTrack = null;
     if (UI.elements.preview) {
       UI.elements.preview.onloadeddata = null;
       UI.elements.preview.onresize = null;
+      UI.elements.preview.onerror = null;
       UI.elements.preview.srcObject = null;
       UI.elements.preview.hidden = true;
     }
@@ -756,13 +1269,20 @@
       clearInterval(state.nativeRefreshTimer);
       state.nativeRefreshTimer = null;
     }
+    pendingNativeFrame = null;
     state.nativeFrameLoading = false;
+    state.nativeTransportMode = 'idle';
+    if (state.nativeInFlightUrl) {
+      revokeUrlSafe(state.nativeInFlightUrl);
+      state.nativeInFlightUrl = '';
+    }
     if (state.nativeObjectUrl) {
-      URL.revokeObjectURL(state.nativeObjectUrl);
+      revokeUrlSafe(state.nativeObjectUrl);
       state.nativeObjectUrl = '';
     }
     if (UI.elements.nativePreview) {
       UI.elements.nativePreview.onload = null;
+      UI.elements.nativePreview.onerror = null;
       UI.elements.nativePreview.removeAttribute('src');
       UI.elements.nativePreview.hidden = true;
     }
@@ -770,11 +1290,7 @@
     if (state.nativeSessionId) {
       const sessId = state.nativeSessionId;
       state.nativeSessionId = '';
-      fetch('/api/native-preview/stop', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ sessionId: sessId }),
-      }).catch(() => {});
+      sendStopNativeSession(sessId, { useBeacon });
     }
 
     if (state.syntheticSource && state.syntheticSource.parentNode) {
@@ -802,43 +1318,28 @@
     }
   }
 
-  async function refreshNativeFrame(gen) {
-    if (
-      gen !== state.nativeGeneration
-      || state.currentDeviceType !== 'native'
-      || !state.nativeSessionId
-      || state.nativeFrameLoading
-    ) {
+  function stop({ silent = false, preserveStatus = false, nextStatus = 'idle' } = {}) {
+    if (!silent) UI.log(UI.t('log.stopping'));
+    bumpGeneration();
+
+    return enqueueTransition(async () => {
+      teardownActiveSession({ silent, preserveStatus, nextStatus });
+    });
+  }
+
+  // Synchronous unload cleanup for pagehide / beforeunload / tab refresh-close
+  function stopForUnload() {
+    if (!state.stream && !state.nativeSessionId && !state.currentDeviceType && !activeAbortController) {
       return;
     }
-    state.nativeFrameLoading = true;
-    try {
-      const res = await fetch(
-        `/api/native-preview/frame?sessionId=${encodeURIComponent(state.nativeSessionId)}&t=${Date.now()}`,
-        { cache: 'no-store' }
-      );
-      if (gen !== state.nativeGeneration) return;
-      if (res.status === 404) {
-        handleUnexpectedDisconnect(UI.t('status.disconnected', { label: state.currentDeviceLabel }));
-        return;
-      }
-      if (!res.ok) return;
-      const blob = await res.blob();
-      if (gen !== state.nativeGeneration) return;
-      if (state.nativeObjectUrl) {
-        URL.revokeObjectURL(state.nativeObjectUrl);
-      }
-      state.nativeObjectUrl = URL.createObjectURL(blob);
-      UI.elements.nativePreview.src = state.nativeObjectUrl;
-    } catch (_) {
-      // Tolerate transient poll errors; Phase B handles native stream reliability
-    } finally {
-      state.nativeFrameLoading = false;
-    }
+    bumpGeneration();
+    teardownActiveSession({ silent: true, preserveStatus: true, nextStatus: 'idle', useBeacon: true });
   }
 
   // Test/verification helper: attach a synthetic image/canvas fixture without touching any physical camera
   function mountSyntheticSource(sourceEl, { width, height, label = 'Synthetic Grid Fixture' } = {}) {
+    bumpGeneration();
+    teardownActiveSession({ silent: true, preserveStatus: true, nextStatus: 'idle' });
     state.currentDeviceType = 'synthetic';
     state.currentDeviceLabel = label;
     state.syntheticSource = sourceEl;
@@ -1266,6 +1767,7 @@
     detectDevices,
     start,
     stop,
+    stopForUnload,
     capture,
     generateCaptureFrame,
     checkQualityLoop,
@@ -1284,5 +1786,6 @@
     refreshLocalizedUi,
     syncCameraUiChrome,
     mountSyntheticSource,
+    createMultipartJpegParser,
   };
 })(window);

@@ -14,7 +14,14 @@ const outputDir = resolveOutputDir();
 const publicDir = path.join(__dirname, 'public');
 const store = createCaptureStore({ outputDir });
 const port = Number(process.env.PORT || 8731);
-const nativePreviewSessions = new Map();
+const NATIVE_PREVIEW_BOUNDARY = 'desklens-frame';
+const DEFAULT_NATIVE_PREVIEW_FPS = 20;
+const DEFAULT_NATIVE_IDLE_TTL_MS = 15000;
+const DEFAULT_NATIVE_DISCONNECT_GRACE_MS = 3000;
+const DEFAULT_KILL_GRACE_MS = 1500;
+const MAX_JPEG_REMAINDER_BYTES = 4 * 1024 * 1024;
+const JPEG_SOI = Buffer.from([0xff, 0xd8]);
+const JPEG_EOI = Buffer.from([0xff, 0xd9]);
 
 const contentTypes = {
   '.html': 'text/html; charset=utf-8',
@@ -275,8 +282,16 @@ function buildAvfoundationCaptureArgs({ deviceIndex, outputPath, deviceLabel, vi
   return args;
 }
 
-function buildAvfoundationPreviewArgs({ deviceIndex, deviceLabel, videoSize } = {}) {
+function buildAvfoundationPreviewArgs({
+  deviceIndex,
+  deviceLabel,
+  videoSize,
+  fps = DEFAULT_NATIVE_PREVIEW_FPS,
+} = {}) {
   const size = videoSize || nativeVideoSizeForDevice(deviceLabel);
+  const safeFps = Number.isFinite(Number(fps)) && Number(fps) >= 1
+    ? Math.min(30, Math.round(Number(fps)))
+    : DEFAULT_NATIVE_PREVIEW_FPS;
   const args = [
     '-hide_banner',
     '-loglevel',
@@ -294,7 +309,7 @@ function buildAvfoundationPreviewArgs({ deviceIndex, deviceLabel, videoSize } = 
     `${deviceIndex}:none`,
     '-an',
     '-vf',
-    'fps=10,scale=1280:-2',
+    `fps=${safeFps},scale=1280:-2`,
     '-q:v',
     '7',
     '-f',
@@ -311,9 +326,9 @@ function extractJpegFrames(buffer) {
   let cursor = 0;
 
   while (cursor < buffer.length) {
-    const start = buffer.indexOf(Buffer.from([0xff, 0xd8]), cursor);
+    const start = buffer.indexOf(JPEG_SOI, cursor);
     if (start === -1) break;
-    const end = buffer.indexOf(Buffer.from([0xff, 0xd9]), start + 2);
+    const end = buffer.indexOf(JPEG_EOI, start + 2);
     if (end === -1) {
       return {
         frames,
@@ -328,6 +343,22 @@ function extractJpegFrames(buffer) {
     frames,
     remainder: Buffer.alloc(0),
   };
+}
+
+function formatMjpegPart(frameBuffer, { boundary = NATIVE_PREVIEW_BOUNDARY, seq } = {}) {
+  const headers = [
+    `--${boundary}`,
+    'Content-Type: image/jpeg',
+    `Content-Length: ${frameBuffer.length}`,
+  ];
+  if (Number.isInteger(seq)) {
+    headers.push(`X-Frame-Seq: ${seq}`);
+  }
+  return Buffer.concat([
+    Buffer.from(`${headers.join('\r\n')}\r\n\r\n`, 'ascii'),
+    frameBuffer,
+    Buffer.from('\r\n', 'ascii'),
+  ]);
 }
 
 function parseFfprobeDimensions(output) {
@@ -452,62 +483,387 @@ async function handleNativeCapture(req, res) {
   }
 }
 
-function startNativePreviewSession({ deviceIndex, deviceLabel }) {
-  if (!Number.isInteger(deviceIndex) || deviceIndex < 0) {
-    throw new Error('deviceIndex must be a non-negative integer');
+function createNativePreviewManager({
+  spawn = childProcess.spawn,
+  now = () => Date.now(),
+  idleTtlMs = DEFAULT_NATIVE_IDLE_TTL_MS,
+  disconnectGraceMs = DEFAULT_NATIVE_DISCONNECT_GRACE_MS,
+  killGraceMs = DEFAULT_KILL_GRACE_MS,
+  fps = DEFAULT_NATIVE_PREVIEW_FPS,
+  boundary = NATIVE_PREVIEW_BOUNDARY,
+  maxRemainderBytes = MAX_JPEG_REMAINDER_BYTES,
+} = {}) {
+  const sessions = new Map();
+  let activeSessionId = null;
+  let sweepTimer = null;
+
+  function unrefTimer(timer) {
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    return timer;
   }
 
-  const sessionId = randomUUID();
-  const resolvedLabel = deviceLabel || `AVFoundation Camera ${deviceIndex}`;
-  const ffmpeg = childProcess.spawn('ffmpeg', buildAvfoundationPreviewArgs({
-    deviceIndex,
-    deviceLabel: resolvedLabel,
-  }), {
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  const session = {
-    id: sessionId,
-    deviceIndex,
-    deviceLabel: resolvedLabel,
-    process: ffmpeg,
-    latestFrame: null,
-    remainder: Buffer.alloc(0),
-    stderr: '',
-    startedAt: new Date(),
-  };
+  function ensureSweepTimer() {
+    if (sweepTimer || sessions.size === 0) return;
+    const intervalMs = Math.max(20, Math.min(Math.floor(Math.min(idleTtlMs, disconnectGraceMs) / 2) || 20, 2000));
+    sweepTimer = unrefTimer(setInterval(() => {
+      sweepIdleSessions();
+    }, intervalMs));
+  }
 
-  nativePreviewSessions.set(sessionId, session);
-
-  ffmpeg.stdout.on('data', (chunk) => {
-    const parsed = extractJpegFrames(Buffer.concat([session.remainder, chunk]));
-    session.remainder = parsed.remainder;
-    if (parsed.frames.length > 0) {
-      session.latestFrame = Buffer.from(parsed.frames[parsed.frames.length - 1]);
+  function clearSweepTimerIfEmpty() {
+    if (sessions.size === 0 && sweepTimer) {
+      clearInterval(sweepTimer);
+      sweepTimer = null;
     }
-  });
+  }
 
-  ffmpeg.stderr.on('data', (chunk) => {
-    session.stderr += chunk.toString('utf8');
-    if (session.stderr.length > 8000) session.stderr = session.stderr.slice(-8000);
-  });
+  function closeSubscriber(session, subscriber) {
+    if (subscriber.closed) return;
+    subscriber.closed = true;
+    subscriber.pendingFrame = null;
+    session.subscribers.delete(subscriber);
+    if (subscriber.cleanup) {
+      subscriber.cleanup();
+      subscriber.cleanup = null;
+    }
+    if (!subscriber.res.writableEnded && !subscriber.res.destroyed) {
+      try {
+        subscriber.res.end();
+      } catch (_) {}
+    }
+  }
 
-  ffmpeg.on('close', () => {
-    nativePreviewSessions.delete(sessionId);
-  });
+  function writeLatestToSubscriber(session, subscriber, frameEntry) {
+    if (subscriber.closed || session.closed) return;
+    if (subscriber.res.destroyed || subscriber.res.writableEnded) {
+      closeSubscriber(session, subscriber);
+      return;
+    }
+    if (subscriber.backpressured) {
+      if (subscriber.pendingFrame) {
+        subscriber.droppedFrames += 1;
+        session.droppedFrames += 1;
+      }
+      subscriber.pendingFrame = frameEntry;
+      return;
+    }
 
-  ffmpeg.on('error', (error) => {
-    session.stderr += `\n${error.message}`;
-  });
+    const payload = formatMjpegPart(frameEntry.frame, { boundary, seq: frameEntry.seq });
+    subscriber.sentFrames += 1;
+    session.lastActivityAt = now();
+    try {
+      const ok = subscriber.res.write(payload);
+      if (ok === false) {
+        subscriber.backpressured = true;
+      }
+    } catch (_) {
+      closeSubscriber(session, subscriber);
+    }
+  }
 
-  return session;
+  function terminateProcess(session) {
+    const proc = session.process;
+    if (!proc || session.processExited) return;
+
+    if (!proc.killed) {
+      try {
+        proc.kill('SIGTERM');
+      } catch (_) {}
+    }
+
+    if (!session.killTimer && killGraceMs > 0) {
+      session.killTimer = unrefTimer(setTimeout(() => {
+        session.killTimer = null;
+        if (session.processExited) return;
+        try {
+          proc.kill('SIGKILL');
+        } catch (_) {}
+      }, killGraceMs));
+    }
+  }
+
+  function finalizeSession(session, reason = 'stopped') {
+    if (session.closed) return false;
+    session.closed = true;
+    session.closeReason = reason;
+
+    if (sessions.get(session.id) === session) {
+      sessions.delete(session.id);
+    }
+    if (activeSessionId === session.id) {
+      activeSessionId = null;
+    }
+
+    for (const subscriber of Array.from(session.subscribers)) {
+      closeSubscriber(session, subscriber);
+    }
+
+    terminateProcess(session);
+    clearSweepTimerIfEmpty();
+    return true;
+  }
+
+  function stopSession(sessionId, reason = 'stopped') {
+    const session = sessions.get(sessionId);
+    if (!session) return false;
+    return finalizeSession(session, reason);
+  }
+
+  function stopAll(reason = 'shutdown') {
+    let count = 0;
+    for (const session of Array.from(sessions.values())) {
+      if (finalizeSession(session, reason)) count += 1;
+    }
+    return count;
+  }
+
+  function sweepIdleSessions() {
+    const current = now();
+    let reaped = 0;
+    for (const session of Array.from(sessions.values())) {
+      if (session.closed) continue;
+      if (session.subscribers.size > 0) {
+        session.lastActivityAt = current;
+        session.disconnectedAt = null;
+        continue;
+      }
+      if (session.disconnectedAt !== null && current - session.disconnectedAt >= disconnectGraceMs) {
+        if (finalizeSession(session, 'subscriber-disconnected-ttl')) reaped += 1;
+        continue;
+      }
+      if (current - session.lastActivityAt >= idleTtlMs) {
+        if (finalizeSession(session, 'idle-ttl')) reaped += 1;
+      }
+    }
+    return reaped;
+  }
+
+  function startSession({ deviceIndex, deviceLabel, videoSize } = {}) {
+    if (!Number.isInteger(deviceIndex) || deviceIndex < 0) {
+      throw new Error('deviceIndex must be a non-negative integer');
+    }
+
+    // Single owned native preview session: stop any prior active session before spawning a new ffmpeg
+    stopAll('replaced');
+
+    const sessionId = randomUUID();
+    const resolvedLabel = deviceLabel || `AVFoundation Camera ${deviceIndex}`;
+    const args = buildAvfoundationPreviewArgs({
+      deviceIndex,
+      deviceLabel: resolvedLabel,
+      videoSize,
+      fps,
+    });
+    const ffmpeg = spawn('ffmpeg', args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const startedMs = now();
+    const session = {
+      id: sessionId,
+      deviceIndex,
+      deviceLabel: resolvedLabel,
+      fps,
+      boundary,
+      process: ffmpeg,
+      processExited: false,
+      closed: false,
+      closeReason: '',
+      killTimer: null,
+      latestFrame: null,
+      frameSeq: 0,
+      droppedFrames: 0,
+      remainder: Buffer.alloc(0),
+      stderr: '',
+      startedAt: new Date(startedMs),
+      lastActivityAt: startedMs,
+      disconnectedAt: null,
+      subscribers: new Set(),
+    };
+
+    sessions.set(sessionId, session);
+    activeSessionId = sessionId;
+    ensureSweepTimer();
+
+    if (ffmpeg.stdout) {
+      ffmpeg.stdout.on('data', (chunk) => {
+        if (session.closed) return;
+        const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const combined = session.remainder.length > 0
+          ? Buffer.concat([session.remainder, bufChunk])
+          : bufChunk;
+        const parsed = extractJpegFrames(combined);
+
+        if (parsed.remainder.length > maxRemainderBytes) {
+          const lastSoi = parsed.remainder.lastIndexOf(JPEG_SOI);
+          session.remainder = lastSoi >= 0 && (parsed.remainder.length - lastSoi) <= maxRemainderBytes
+            ? Buffer.from(parsed.remainder.subarray(lastSoi))
+            : Buffer.alloc(0);
+        } else {
+          session.remainder = parsed.remainder.length > 0 ? Buffer.from(parsed.remainder) : Buffer.alloc(0);
+        }
+
+        if (parsed.frames.length > 0) {
+          // Bounded latest-frame semantics: if multiple frames arrived in one read, drop older frames
+          if (parsed.frames.length > 1) {
+            session.droppedFrames += parsed.frames.length - 1;
+          }
+          const latest = Buffer.from(parsed.frames[parsed.frames.length - 1]);
+          session.latestFrame = latest;
+          session.frameSeq += 1;
+          const entry = { frame: latest, seq: session.frameSeq };
+
+          for (const subscriber of Array.from(session.subscribers)) {
+            writeLatestToSubscriber(session, subscriber, entry);
+          }
+        }
+      });
+    }
+
+    if (ffmpeg.stderr) {
+      ffmpeg.stderr.on('data', (chunk) => {
+        session.stderr += chunk.toString('utf8');
+        if (session.stderr.length > 8000) session.stderr = session.stderr.slice(-8000);
+      });
+    }
+
+    const onProcessEnd = (reason) => {
+      session.processExited = true;
+      if (session.killTimer) {
+        clearTimeout(session.killTimer);
+        session.killTimer = null;
+      }
+      if (!session.closed) {
+        finalizeSession(session, reason);
+      }
+    };
+
+    ffmpeg.on('close', () => onProcessEnd('process-closed'));
+    ffmpeg.on('exit', () => {
+      session.processExited = true;
+      if (session.killTimer) {
+        clearTimeout(session.killTimer);
+        session.killTimer = null;
+      }
+    });
+    ffmpeg.on('error', (error) => {
+      session.stderr += `\n${error.message}`;
+      onProcessEnd('process-error');
+    });
+
+    return session;
+  }
+
+  function getSession(sessionId) {
+    return sessions.get(sessionId) || null;
+  }
+
+  function touchSession(sessionId) {
+    const session = sessions.get(sessionId);
+    if (!session || session.closed) return null;
+    session.lastActivityAt = now();
+    session.disconnectedAt = null;
+    return session;
+  }
+
+  function attachStream(sessionId, req, res, { stopOnDisconnect = false } = {}) {
+    const session = sessions.get(sessionId);
+    if (!session || session.closed) return null;
+
+    session.lastActivityAt = now();
+    session.disconnectedAt = null;
+
+    res.writeHead(200, {
+      'content-type': `multipart/x-mixed-replace; boundary=${boundary}`,
+      'cache-control': 'no-store, no-cache, must-revalidate',
+      'x-accel-buffering': 'no',
+      connection: 'close',
+    });
+
+    const subscriber = {
+      res,
+      closed: false,
+      backpressured: false,
+      pendingFrame: null,
+      sentFrames: 0,
+      droppedFrames: 0,
+      cleanup: null,
+    };
+
+    const onDrain = () => {
+      if (subscriber.closed || session.closed) return;
+      subscriber.backpressured = false;
+      const pending = subscriber.pendingFrame;
+      subscriber.pendingFrame = null;
+      if (pending) {
+        writeLatestToSubscriber(session, subscriber, pending);
+      }
+    };
+
+    const onDisconnect = () => {
+      if (subscriber.closed) return;
+      closeSubscriber(session, subscriber);
+      if (stopOnDisconnect) {
+        finalizeSession(session, 'direct-stream-closed');
+        return;
+      }
+      if (!session.closed && session.subscribers.size === 0) {
+        session.disconnectedAt = now();
+      }
+    };
+
+    res.on('drain', onDrain);
+    res.on('close', onDisconnect);
+    res.on('error', onDisconnect);
+    if (req && typeof req.on === 'function') {
+      req.on('close', onDisconnect);
+    }
+
+    subscriber.cleanup = () => {
+      if (typeof res.off === 'function') {
+        res.off('drain', onDrain);
+        res.off('close', onDisconnect);
+        res.off('error', onDisconnect);
+      }
+      if (req && typeof req.off === 'function') {
+        req.off('close', onDisconnect);
+      }
+    };
+
+    session.subscribers.add(subscriber);
+
+    if (session.latestFrame) {
+      writeLatestToSubscriber(session, subscriber, {
+        frame: session.latestFrame,
+        seq: session.frameSeq,
+      });
+    }
+
+    return subscriber;
+  }
+
+  return {
+    sessions,
+    get activeSessionId() {
+      return activeSessionId;
+    },
+    startSession,
+    stopSession,
+    stopAll,
+    getSession,
+    touchSession,
+    attachStream,
+    sweepIdleSessions,
+  };
+}
+
+const nativePreviewManager = createNativePreviewManager();
+
+function startNativePreviewSession({ deviceIndex, deviceLabel }) {
+  return nativePreviewManager.startSession({ deviceIndex, deviceLabel });
 }
 
 function stopNativePreviewSession(sessionId) {
-  const session = nativePreviewSessions.get(sessionId);
-  if (!session) return false;
-  nativePreviewSessions.delete(sessionId);
-  if (!session.process.killed) session.process.kill('SIGTERM');
-  return true;
+  return nativePreviewManager.stopSession(sessionId);
 }
 
 async function handleStartNativePreview(req, res) {
@@ -526,6 +882,9 @@ async function handleStartNativePreview(req, res) {
       sessionId: session.id,
       deviceIndex: session.deviceIndex,
       deviceLabel: session.deviceLabel,
+      fps: session.fps,
+      streamUrl: `/api/native-preview/stream?sessionId=${encodeURIComponent(session.id)}`,
+      frameUrl: `/api/native-preview/frame?sessionId=${encodeURIComponent(session.id)}`,
     });
   } catch (error) {
     sendError(res, 400, error.message);
@@ -534,17 +893,28 @@ async function handleStartNativePreview(req, res) {
 
 async function handleStopNativePreview(req, res) {
   try {
-    const body = JSON.parse(await readRequestBody(req, 1024 * 1024));
-    const stopped = stopNativePreviewSession(body.sessionId);
+    const rawBody = await readRequestBody(req, 1024 * 1024);
+    const body = rawBody.trim() ? JSON.parse(rawBody) : {};
+    const stopped = body.sessionId ? stopNativePreviewSession(body.sessionId) : false;
     sendJson(res, 200, { stopped });
   } catch (error) {
     sendError(res, 400, error.message);
   }
 }
 
+function handleNativePreviewStream(url, req, res) {
+  const sessionId = url.searchParams.get('sessionId');
+  const session = nativePreviewManager.getSession(sessionId);
+  if (!session || session.closed) {
+    sendError(res, 404, 'Native preview session not found');
+    return;
+  }
+  nativePreviewManager.attachStream(sessionId, req, res);
+}
+
 function handleNativePreviewFrame(url, res) {
   const sessionId = url.searchParams.get('sessionId');
-  const session = nativePreviewSessions.get(sessionId);
+  const session = nativePreviewManager.touchSession(sessionId);
   if (!session) {
     sendError(res, 404, 'Native preview session not found');
     return;
@@ -572,34 +942,9 @@ function handleNativePreview(url, req, res) {
     sendError(res, 400, 'deviceIndex must be a non-negative integer');
     return;
   }
-
-  const ffmpeg = childProcess.spawn('ffmpeg', buildAvfoundationPreviewArgs({ deviceIndex }), {
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let stderr = '';
-
-  res.writeHead(200, {
-    'content-type': 'multipart/x-mixed-replace; boundary=ffmpeg',
-    'cache-control': 'no-store, no-cache, must-revalidate',
-    connection: 'close',
-  });
-
-  ffmpeg.stdout.pipe(res);
-  ffmpeg.stderr.on('data', (chunk) => {
-    stderr += chunk.toString('utf8');
-  });
-
-  const stop = () => {
-    if (!ffmpeg.killed) ffmpeg.kill('SIGTERM');
-  };
-  req.on('close', stop);
-  res.on('close', stop);
-  ffmpeg.on('error', (error) => {
-    if (!res.headersSent) sendError(res, 500, error.message);
-  });
-  ffmpeg.on('close', () => {
-    if (!res.destroyed && stderr) res.end();
-  });
+  const deviceLabel = url.searchParams.get('deviceLabel') || undefined;
+  const session = nativePreviewManager.startSession({ deviceIndex, deviceLabel });
+  nativePreviewManager.attachStream(session.id, req, res, { stopOnDisconnect: true });
 }
 
 const server = http.createServer((req, res) => {
@@ -650,6 +995,11 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (req.method === 'GET' && url.pathname === '/api/native-preview/stream') {
+    handleNativePreviewStream(url, req, res);
+    return;
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/native-preview/frame') {
     handleNativePreviewFrame(url, res);
     return;
@@ -684,7 +1034,21 @@ const server = http.createServer((req, res) => {
   sendError(res, 405, 'Method not allowed');
 });
 
+server.on('close', () => {
+  nativePreviewManager.stopAll('server-close');
+});
+
 if (require.main === module) {
+  const handleProcessShutdown = () => {
+    nativePreviewManager.stopAll('process-signal');
+    server.close(() => process.exit(0));
+  };
+  process.on('SIGINT', handleProcessShutdown);
+  process.on('SIGTERM', handleProcessShutdown);
+  process.on('exit', () => {
+    nativePreviewManager.stopAll('process-exit');
+  });
+
   server.listen(port, '127.0.0.1', () => {
     const url = `http://localhost:${port}`;
     console.log(`DeskLens is running: ${url}`);
@@ -696,10 +1060,17 @@ if (require.main === module) {
 }
 
 module.exports = {
+  NATIVE_PREVIEW_BOUNDARY,
+  DEFAULT_NATIVE_PREVIEW_FPS,
+  DEFAULT_NATIVE_IDLE_TTL_MS,
+  DEFAULT_NATIVE_DISCONNECT_GRACE_MS,
   buildAvfoundationCaptureArgs,
   buildAvfoundationPreviewArgs,
   nativeVideoSizeForDevice,
   extractJpegFrames,
+  formatMjpegPart,
+  createNativePreviewManager,
+  nativePreviewManager,
   server,
   decodeDataUrl,
   parseAvfoundationVideoDevices,

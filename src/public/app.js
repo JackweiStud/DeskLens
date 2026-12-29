@@ -342,6 +342,15 @@
   }
 
   function bindEvents() {
+    // Safe camera & native session cleanup on pagehide / refresh / tab close
+    const handlePageUnload = () => {
+      if (root.CameraHandler && typeof root.CameraHandler.stopForUnload === 'function') {
+        root.CameraHandler.stopForUnload();
+      }
+    };
+    window.addEventListener('pagehide', handlePageUnload);
+    window.addEventListener('beforeunload', handlePageUnload);
+
     // Camera Start / Stop / Capture
     if (UI.elements.startCameraButton) {
       UI.elements.startCameraButton.addEventListener('click', async () => {
