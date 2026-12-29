@@ -335,6 +335,17 @@ function createClientRuntime({ fetchImpl, getUserMediaImpl, sendBeaconImpl } = {
       getContext() { return makeFakeCtx(); },
       toDataURL() { return 'data:image/jpeg;base64,/9j/4AAQSkZJRg=='; },
     };
+    if (id === 'deviceSelect') {
+      Object.defineProperty(el, 'value', {
+        get() { return this.selectedOptions[0]?.value || ''; },
+        set(value) { this.selectedIndex = this.options.findIndex(o => o.value === value); },
+      });
+    }
+    if (id === 'deviceSelect' || id === 'devicePopoverList') {
+      Object.defineProperty(el, 'innerHTML', {
+        set() { this.children = []; this.options = []; },
+      });
+    }
     if (id) elementsById.set(id, el);
     return el;
   }
@@ -912,4 +923,165 @@ test('serialized device transitions stop prior session before starting next and 
   assert.equal(CameraHandler.state.firstFrameReady, false);
   assert.equal(CameraHandler.state.currentDeviceType, null);
   assert.equal(CameraHandler.state.nativeSessionId, '');
+});
+
+async function cameraPage() {
+  const devices = { native: [], browser: [] };
+  const starts = [];
+  const stream = createControllableStreamBody();
+  const rt = createClientRuntime({
+    fetchImpl: async (url, init) => {
+      if (url === '/api/system-cameras') return { ok: true, json: () => ({ devices: devices.native }) };
+      if (url === '/api/native-preview/start') {
+        starts.push(JSON.parse(init.body).deviceIndex);
+        return { ok: true, json: () => ({ sessionId: 'paper' }) };
+      }
+      return { ok: true, status: 200, body: stream };
+    },
+    getUserMediaImpl: async ({ video }) => {
+      starts.push(video.deviceId.exact);
+      const track = { stop() {}, addEventListener() {}, getSettings: () => ({ deviceId: video.deviceId.exact }) };
+      return { getTracks: () => [track], getVideoTracks: () => [track] };
+    },
+  });
+  const { sandbox } = rt;
+  const media = sandbox.navigator.mediaDevices;
+  media.enumerateDevices = async () => devices.browser;
+  media.addEventListener = (event, fn) => { media[event] = fn; };
+  const el = id => rt.elementsById.get(id);
+  const click = async target => {
+    (typeof target === 'string' ? el(target) : target).dispatchEvent({ type: 'click', stopPropagation() {} });
+    await flushMicrotasks();
+  };
+  sandbox.dispatchEvent(new sandbox.Event('DOMContentLoaded'));
+  await flushMicrotasks();
+  return { sandbox, devices, media, starts, stream, el, click, select: el('deviceSelect'), camera: sandbox.CameraHandler };
+}
+
+const browserCam = (label, deviceId) => ({ kind: 'videoinput', label, deviceId });
+
+test('Start discovers both iPhone views, prefers Desk View, and keeps live view through menu refresh', async () => {
+  const { devices, click, starts, select, el, stream, camera, sandbox } = await cameraPage();
+  await click('startCameraButton');
+  assert.match(el('qualityHint').textContent, /Connect a camera/);
+  devices.native = [{ label: 'iPhone Camera', index: 0 }, { label: 'iPhone Desk View Camera', index: 1 }];
+  devices.browser = [browserCam('iPhone Camera', 'phone')];
+  await click('startCameraButton');
+  assert.deepEqual(starts, [1]);
+  assert.deepEqual(select.options.map(o => o.value), ['native:0', 'native:1']);
+  assert.equal(el('resolutionMode').disabled, true);
+  assert.match(el('devicePopoverList').children[1].children[1].textContent, /Recommended/);
+  stream.push(formatMjpegPart(makeSyntheticJpeg(1, 16), { seq: 1 }));
+  await flushMicrotasks();
+  const img = el('nativePreview');
+  img.naturalWidth = 1024;
+  img.naturalHeight = 768;
+  img.onload();
+  sandbox.I18n.setLanguage('zh');
+  assert.match(el('actualResolution').textContent, /实际分辨率.*1024 × 768/);
+  assert.match(el('devicePopoverList').children[1].children[1].textContent, /推荐/);
+  devices.native = [];
+  devices.browser = [];
+  await click('deviceSelectorBtn');
+  await click('refreshDevicesButton');
+  assert.equal(select.options.length, 0);
+  assert.equal(camera.state.connectionStatus, 'live');
+  assert.equal(el('deviceTriggerLabel').textContent, 'iPhone Desk View Camera');
+  assert.equal(el('resolutionMode').disabled, true);
+  assert.deepEqual(starts, [1]);
+  await click('stopCameraButton');
+  assert.match(el('actualResolution').textContent, /实际分辨率.*--/);
+});
+
+test('explicit ordinary view follows new native index and never opens its replacement', async () => {
+  const { devices, media, click, starts, el, select } = await cameraPage();
+  media.enumerateDevices = async () => { throw new Error('denied'); };
+  devices.native = [{ label: 'iPhone Camera', index: 0 }, { label: 'iPhone Desk View Camera', index: 1 }];
+  await click('refreshDevicesButton');
+  await click(el('devicePopoverList').children[0]);
+  devices.native = [{ label: 'iPhone Desk View Camera', index: 0 }, { label: 'iPhone Camera', index: 2 }];
+  await click('startCameraButton');
+  assert.deepEqual(starts, [2]);
+  await click('stopCameraButton');
+  devices.native = [{ label: 'Other Camera', index: 2 }];
+  await click('startCameraButton');
+  assert.deepEqual(starts, [2]);
+  assert.equal(select.value, '');
+  assert.match(el('qualityHint').textContent, /unavailable/);
+});
+
+test('exact unique labels only, preserving ambiguous names, browser priority and browser-only startup', async () => {
+  const { devices, click, starts, select, el } = await cameraPage();
+  devices.native = ["Jack’s  iPhone Camera", 'USB Camera', 'USB', 'Twin', 'Twin'].map((label, index) => ({ label, index }));
+  devices.browser = [browserCam(" Jack's iPhone Camera ", 'p'), browserCam('USB Camera', 'usb'), browserCam('Twin', 't')];
+  await click('refreshDevicesButton');
+  assert.deepEqual(select.options.map(o => o.value), ['webrtc:usb', 'webrtc:t', 'native:0', 'native:2', 'native:3', 'native:4']);
+  assert.equal(el('devicePopoverList').children[2].children.length, 1);
+  devices.native = [];
+  devices.browser = [browserCam('USB Camera', 'usb')];
+  await click('refreshDevicesButton');
+  await click('startCameraButton');
+  assert.deepEqual(starts, ['usb']);
+  assert.equal(el('resolutionMode').disabled, false);
+  await click('stopCameraButton');
+});
+
+test('debounced insertion only refreshes, Stop cancels pending discovery and duplicate Start opens once', async () => {
+  const { devices, media, click, starts, sandbox, el, camera } = await cameraPage();
+  const timers = new Map();
+  sandbox.setTimeout = (fn, delay) => { timers.set(fn, delay); return fn; };
+  sandbox.clearTimeout = fn => timers.delete(fn);
+  devices.browser = [browserCam('USB', 'one')];
+  media.devicechange();
+  media.devicechange();
+  assert.equal(timers.size, 1);
+  timers.keys().next().value();
+  await flushMicrotasks();
+  assert.equal(el('deviceSelect').value, 'webrtc:one');
+  assert.deepEqual(starts, []);
+  let resolve;
+  media.enumerateDevices = () => new Promise(done => { resolve = done; });
+  await click('startCameraButton');
+  await click('stopCameraButton');
+  media.enumerateDevices = async () => devices.browser;
+  await Promise.all([click('startCameraButton'), click('startCameraButton')]);
+  resolve([browserCam('Stale', 'old')]);
+  await flushMicrotasks();
+  assert.deepEqual(starts, ['one']);
+  assert.equal(el('deviceSelect').value, 'webrtc:one');
+  assert.equal(camera.state.firstFrameReady, false);
+  const timeout = [...timers].find(([, delay]) => delay === 15000);
+  timeout[0]();
+  await flushMicrotasks();
+  assert.equal(camera.state.connectionStatus, 'error');
+  assert.match(el('qualityHint').textContent, /No playable frame/);
+});
+
+test('a replacement browser ID requires reselection even with an identical label', async () => {
+  const { devices, click, starts, el } = await cameraPage();
+  devices.browser = [browserCam('USB', 'first')];
+  await click('refreshDevicesButton');
+  await click(el('devicePopoverList').children[0]);
+  devices.browser = [browserCam('USB', 'second')];
+  await click('startCameraButton');
+  assert.deepEqual(starts, []);
+  assert.match(el('qualityHint').textContent, /unavailable/);
+  await click(el('devicePopoverList').children[0]);
+  await click('startCameraButton');
+  assert.deepEqual(starts, ['second']);
+  await click('stopCameraButton');
+});
+
+test('native index reuse does not suppress an explicit switch or restart the same view', async () => {
+  const { devices, click, starts, el } = await cameraPage();
+  devices.native = [{ index: 0, label: 'iPhone Camera' }];
+  await click('startCameraButton');
+  devices.native = [{ index: 0, label: 'iPhone Desk View Camera' }, { index: 1, label: 'iPhone Camera' }];
+  await click('refreshDevicesButton');
+  await click(el('devicePopoverList').children[1]);
+  assert.deepEqual(starts, [0]);
+  await click(el('devicePopoverList').children[0]);
+  assert.deepEqual(starts, [0, 0]);
+  assert.equal(el('deviceTriggerLabel').textContent, 'iPhone Desk View Camera');
+  await click('stopCameraButton');
 });

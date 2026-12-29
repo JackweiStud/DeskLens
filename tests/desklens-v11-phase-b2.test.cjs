@@ -658,6 +658,8 @@ test('UI & frontend runtime: Settings-only folder change, cross-day History pagi
   async function fakeFetch(url, opts = {}) {
     const method = (opts.method || 'GET').toUpperCase();
     if (method === 'POST' && url === '/api/captures') {
+      const { subject, difficulty, notes } = JSON.parse(opts.body);
+      assert.deepEqual([subject, difficulty, notes], ['none', 'none', '']);
       capturePostCount += 1;
     }
     const headers = {

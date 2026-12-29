@@ -33,12 +33,16 @@
 
       if (root.CameraHandler) {
         const firstScan = await root.CameraHandler.detectDevices();
-        UI.setStatus(UI.t('status.ready'), 'normal');
+        let deviceChangeTimer;
+        navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+          clearTimeout(deviceChangeTimer);
+          deviceChangeTimer = setTimeout(() => root.CameraHandler.detectDevices({ silent: true }), 300);
+        });
 
         setTimeout(async () => {
           const secondScan = await root.CameraHandler.detectDevices({ silent: true });
           const prev = new Set(firstScan.deviceValues || []);
-          const added = (secondScan.deviceValues || []).filter((v) => !prev.has(v));
+          const added = (secondScan.deviceValues || []).filter((v) => v && !prev.has(v));
           if (added.length > 0) {
             const addedLabels = (secondScan.deviceLabels || [])
               .filter((_, i) => !prev.has(secondScan.deviceValues[i]))
@@ -354,7 +358,7 @@
     // Camera Start / Stop / Capture
     if (UI.elements.startCameraButton) {
       UI.elements.startCameraButton.addEventListener('click', async () => {
-        if (root.CameraHandler) await root.CameraHandler.start();
+        if (root.CameraHandler && !UI.elements.startCameraButton.disabled) await root.CameraHandler.start();
       });
     }
     if (UI.elements.stopCameraButton) {
@@ -373,7 +377,7 @@
     const handleRefreshDevices = async () => {
       if (!root.CameraHandler) return;
       await root.CameraHandler.detectDevices();
-      UI.setStatus(UI.t('status.refreshOk'), 'ok');
+      if (!UI.elements.deviceSelect?.value) return;
       UI.showToast(UI.t('status.refreshOk'), 'success');
     };
     if (UI.elements.refreshDevicesButton) UI.elements.refreshDevicesButton.addEventListener('click', handleRefreshDevices);
@@ -383,9 +387,8 @@
     if (UI.elements.deviceSelect) {
       UI.elements.deviceSelect.addEventListener('change', async () => {
         if (!root.CameraHandler) return;
-        root.CameraHandler.updateResolutionSelectState();
-        root.CameraHandler.syncCameraUiChrome();
-        if (root.CameraHandler.state.currentDeviceType) {
+        if (!root.CameraHandler.selectSource()) return;
+        if (root.CameraHandler.state.currentDeviceType || root.CameraHandler.state.connectionStatus === 'connecting') {
           UI.log(UI.t('log.deviceChanged'));
           await root.CameraHandler.start();
         } else {
@@ -408,6 +411,7 @@
       UI.elements.deviceSelectorBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         togglePopover('device');
+        if (openPopoverId === 'device') root.CameraHandler?.detectDevices({ silent: true });
       });
     }
     if (UI.elements.qualityButton) {
@@ -418,12 +422,6 @@
     }
     if (UI.elements.fsQualityButton) {
       UI.elements.fsQualityButton.addEventListener('click', (e) => {
-        e.stopPropagation();
-        togglePopover('quality');
-      });
-    }
-    if (UI.elements.settingsOpenQualityBtn) {
-      UI.elements.settingsOpenQualityBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         togglePopover('quality');
       });

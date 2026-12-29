@@ -444,7 +444,7 @@
                 </div>
               </section>
 
-              <!-- Camera Resolution & Hardware Summary -->
+              <!-- Camera Resolution -->
               <section class="settings-section">
                 <h3 class="settings-section-title" data-i18n="settings.camera">Camera &amp; resolution</h3>
                 <label class="setting-field">
@@ -456,46 +456,9 @@
                   </select>
                 </label>
                 <div class="settings-meta-row">
-                  <span id="actualResolution" class="res-text">Actual resolution: --</span>
-                </div>
-                <div class="settings-row-between">
-                  <span class="settings-note" data-i18n="settings.hardwareSummary">Hardware controls open in Image quality when supported by the active camera.</span>
-                  <button id="settingsOpenQualityBtn" type="button" class="popover-link-btn" data-i18n="settings.openQuality">Open quality controls</button>
+                  <span id="actualResolution" data-i18n="res.actual" class="res-text">Actual resolution: --</span>
                 </div>
               </section>
-
-              <!-- Optional Archive Labels (Default Unlabeled) -->
-              <details class="settings-details">
-                <summary>
-                  <span data-i18n="settings.labels">Optional archive labels</span>
-                  <span class="summary-badge" data-i18n="settings.labelsHint">Unlabeled by default</span>
-                </summary>
-                <div class="settings-details-body">
-                  <label class="setting-field">
-                    <span data-i18n="settings.subject">Subject</span>
-                    <select id="presetSubject" class="styled-select">
-                      <option value="none" selected data-i18n="settings.subject.none">Unlabeled (default)</option>
-                      <option value="math" data-i18n="settings.subject.math">Math</option>
-                      <option value="chinese" data-i18n="settings.subject.chinese">Chinese</option>
-                      <option value="english" data-i18n="settings.subject.english">English</option>
-                      <option value="other" data-i18n="settings.subject.other">Other</option>
-                    </select>
-                  </label>
-                  <label class="setting-field">
-                    <span data-i18n="settings.difficulty">Difficulty</span>
-                    <select id="presetDifficulty" class="styled-select">
-                      <option value="none" selected data-i18n="settings.difficulty.none">Unlabeled</option>
-                      <option value="easy" data-i18n="settings.difficulty.easy">Easy</option>
-                      <option value="medium" data-i18n="settings.difficulty.medium">Medium</option>
-                      <option value="hard" data-i18n="settings.difficulty.hard">Hard</option>
-                    </select>
-                  </label>
-                  <label class="setting-field">
-                    <span data-i18n="settings.notes">Notes</span>
-                    <input id="presetNotes" type="text" class="styled-input" data-i18n-placeholder="settings.notesPlaceholder" placeholder="Optional note, e.g. Unit 1" />
-                  </label>
-                </div>
-              </details>
 
               <!-- Diagnostics & Logs -->
               <details class="settings-details">

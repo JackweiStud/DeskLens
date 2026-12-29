@@ -101,12 +101,9 @@ test('native preview sessions stream frames with fallback and stop cleanly on st
   assert.match(stylesCss, /\[hidden\]/);
 });
 
-test('labels, no A4 UI, shutter/toast feedback, recent delete, and v1.1 panel chrome stay wired', () => {
-  assert.match(indexHtml, /id="presetSubject"/);
-  assert.match(indexHtml, /id="presetDifficulty"/);
-  assert.match(indexHtml, /id="presetNotes"/);
-  assert.match(uiJs, /presetSubject:\s*document\.getElementById/);
-  assert.match(cameraJs, /presetSubject/);
+test('simplified settings, no A4 UI, shutter/toast feedback, recent delete, and v1.1 panel chrome stay wired', () => {
+  assert.doesNotMatch(indexHtml + uiJs + cameraJs + appJs, /presetSubject|presetDifficulty|presetNotes|settingsOpenQualityBtn|hardwareSummary/);
+  assert.match(indexHtml, /id="qualityButton"/);
 
   // v1.1 removes A4 guide UI and bottom-bar save path
   assert.doesNotMatch(indexHtml, /id="a4GuideMode"/);

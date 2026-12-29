@@ -101,6 +101,7 @@
   }
 
   function bumpGeneration() {
+    activeScan?.abort();
     const prevAbort = activeAbortController;
     activeAbortController = null;
     state.sessionGeneration += 1;
@@ -345,6 +346,7 @@
   }
 
   function setConnectionStatus(status, { firstFrameReady } = {}) {
+    if (status !== 'connecting') clearTimeout(frameTimer);
     state.connectionStatus = status;
     if (typeof firstFrameReady === 'boolean') {
       state.firstFrameReady = firstFrameReady;
@@ -377,7 +379,7 @@
       const selectedOpt = UI.elements.deviceSelect && UI.elements.deviceSelect.selectedOptions[0];
       const label = state.currentDeviceLabel
         || (selectedOpt && (selectedOpt.dataset.label || selectedOpt.textContent))
-        || UI.t('device.none');
+        || UI.t(UI.elements.deviceSelect?.options.length ? 'device.selectTitle' : 'device.none');
       UI.elements.deviceTriggerLabel.textContent = label;
     }
 
@@ -429,9 +431,7 @@
       btn.setAttribute('aria-selected', String(isSelected));
       btn.dataset.value = opt.value;
 
-      const typeBadge = opt.dataset.type === 'native'
-        ? UI.t('device.type.native')
-        : UI.t('device.type.webrtc');
+      const badge = opt.dataset.badge;
 
       const nameSpan = document.createElement('span');
       nameSpan.className = 'device-option-name';
@@ -439,18 +439,15 @@
 
       const metaSpan = document.createElement('span');
       metaSpan.className = 'device-option-badge';
-      metaSpan.textContent = typeBadge;
+      metaSpan.textContent = badge ? UI.t(badge) : '';
 
       btn.appendChild(nameSpan);
-      btn.appendChild(metaSpan);
+      if (badge) btn.appendChild(metaSpan);
 
       btn.addEventListener('click', () => {
-        if (select.value !== opt.value) {
-          select.value = opt.value;
-          select.dispatchEvent(new Event('change'));
-        } else {
-          syncCameraUiChrome();
-        }
+        if (!Array.from(select.options).includes(opt)) return;
+        select.value = opt.value;
+        select.dispatchEvent(new Event('change'));
         if (typeof root.DeskLensApp?.closePopovers === 'function') {
           root.DeskLensApp.closePopovers();
         }
@@ -624,118 +621,143 @@
     UI.showToast(UI.t('toast.qualityReset'), 'success');
   }
 
-  // Device discovery (WebRTC + macOS AVFoundation ffmpeg)
-  async function detectDevices({ silent = false } = {}) {
+  // AVFoundation indexes are valid only within a scan. Never use them as identity.
+  let choice = null;
+  let activeScan = null;
+  let scanNumber = 0;
+  let frameTimer;
+  const normalizeLabel = (label) => (label || '').trim().replace(/\s+/g, ' ').replace(/[‘’]/g, "'").toLowerCase();
+  const isDesk = (name) => /desk\s*view|桌面视角|桌上视角/i.test(name);
+
+  function cameraOptions(browser, native) {
+    const counts = (devices, name) => devices.filter(d => normalizeLabel(d.label) === name).length;
+    const options = [];
+    const hasDesk = [...browser, ...native].some(d => isDesk(d.label));
+    function add(device, index, type) {
+      const name = normalizeLabel(device.label);
+      const web = type === 'webrtc';
+      const duplicate = !name || counts(browser, name) > 1 || counts(native, name) > 1;
+      const paired = !duplicate && counts(browser, name) && counts(native, name);
+      const desk = isDesk(name);
+      const phone = /iphone/i.test(name);
+      const preferNative = phone || desk;
+      if (paired && (web ? preferNative : !preferNative)) return;
+
+      const opt = document.createElement('option');
+      opt.value = web ? `webrtc:${device.deviceId}` : `native:${device.index}`;
+      opt.dataset.type = type;
+      opt.dataset.browserId = web ? device.deviceId : '';
+      opt.dataset.label = device.label || UI.t('device.needAuth', { index: index + 1 });
+      opt.textContent = opt.dataset.label;
+      if (hasDesk && (desk || phone)) opt.dataset.badge = desk ? 'device.desk' : 'device.rear';
+      // Duplicate native names have no persistent identifier. Require reselection after a scan.
+      opt.dataset.key = !duplicate ? 'view:' + name
+        : web && device.deviceId ? opt.value : `scan:${scanNumber}:${options.length}`;
+      options.push(opt);
+    }
+    browser.forEach((d, i) => add(d, i, 'webrtc'));
+    native.forEach((d, i) => add(d, i, 'native'));
+    return options;
+  }
+
+  function matchesChoice(opt) {
+    if (choice.browserId && opt.dataset.browserId) return choice.browserId === opt.dataset.browserId;
+    return choice.key === opt.dataset.key;
+  }
+
+  function selectSource() {
+    const opt = UI.elements.deviceSelect.selectedOptions[0];
+    if (!opt?.value) return false;
+    const unchanged = choice && matchesChoice(opt);
+    choice = opt.dataset;
+    updateResolutionSelectState();
+    syncCameraUiChrome();
+    return !unchanged || !state.currentDeviceType;
+  }
+
+  function detectDevices(options = {}) {
+    const generation = state.sessionGeneration;
+    return enqueueTransition(async () => {
+      if (generation !== state.sessionGeneration) return { deviceValues: [] };
+      activeScan = createAbortControllerSafe();
+      try {
+        return await runScan(options, activeScan.signal);
+      } finally {
+        activeScan = null;
+      }
+    });
+  }
+
+  async function runScan(options, signal) {
+    try {
+      return await raceWithAbort(scanDevices(options, signal), signal);
+    } catch (err) {
+      if (!isAbortError(err)) throw err;
+      return { deviceValues: [] };
+    }
+  }
+
+  function renderDeviceList(list, devices, emptyKey, describe) {
+    if (!list) return;
+    list.innerHTML = '';
+    const labels = devices.length ? devices.map(describe) : [UI.t(emptyKey)];
+    for (const label of labels) {
+      const li = document.createElement('li');
+      li.textContent = label;
+      list.appendChild(li);
+    }
+  }
+
+  async function scanDevices({ silent = false, starting = false }, signal) {
     if (!silent) UI.log(UI.t('log.detecting'));
     try {
       let systemDevices = [];
+      let browserDevices = [];
       try {
         const response = await fetch('/api/system-cameras');
-        if (response.ok) {
-          const sysPayload = await response.json();
-          systemDevices = sysPayload.devices || [];
-
-          if (UI.elements.systemDevicesList) {
-            UI.elements.systemDevicesList.innerHTML = '';
-            if (systemDevices.length === 0) {
-              UI.elements.systemDevicesList.innerHTML = `<li>${UI.t('log.noSystemCameras')}</li>`;
-            } else {
-              systemDevices.forEach((d) => {
-                const li = document.createElement('li');
-                li.textContent = UI.t('device.systemIndex', { index: d.index, label: d.label });
-                UI.elements.systemDevicesList.appendChild(li);
-              });
-            }
-          }
-        }
+        if (response.ok) systemDevices = (await response.json()).devices || [];
       } catch (err) {
         UI.log(UI.t('log.systemFetchFailed', { message: err.message }), 'warn');
       }
+      if (signal.aborted) return;
+      try {
+        const all = await navigator.mediaDevices?.enumerateDevices?.();
+        browserDevices = (all || []).filter(d => d.kind === 'videoinput');
+      } catch (err) {
+        UI.log(UI.t('status.detectError', { message: err.message }), 'warn');
+      }
+      if (signal.aborted) return;
 
-      let browserDevices = [];
-      if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
-        const all = await navigator.mediaDevices.enumerateDevices();
-        browserDevices = all.filter((d) => d.kind === 'videoinput');
+      renderDeviceList(UI.elements.systemDevicesList, systemDevices, 'log.noSystemCameras',
+        d => UI.t('device.systemIndex', { index: d.index, label: d.label }));
+      renderDeviceList(UI.elements.browserDevicesList, browserDevices, 'log.noBrowserCameras',
+        (d, i) => d.label || UI.t('log.browserCamera', { index: i + 1 }));
 
-        if (UI.elements.browserDevicesList) {
-          UI.elements.browserDevicesList.innerHTML = '';
-          if (browserDevices.length === 0) {
-            UI.elements.browserDevicesList.innerHTML = `<li>${UI.t('log.noBrowserCameras')}</li>`;
-          } else {
-            browserDevices.forEach((d, idx) => {
-              const li = document.createElement('li');
-              li.textContent = d.label || UI.t('log.browserCamera', { index: idx + 1 });
-              UI.elements.browserDevicesList.appendChild(li);
-            });
-          }
+      // A one-shot selection of indistinguishable inputs is valid only against
+      // the same list. A background refresh always invalidates that selection.
+      const previous = state.lastScan;
+      const signature = (browser, native) => JSON.stringify([
+        browser.map(d => [d.deviceId, d.label]), native.map(d => [d.index, d.label]),
+      ]);
+      if (!starting || signature(browserDevices, systemDevices) !== signature(previous.browserDevices, previous.systemDevices)) {
+        scanNumber++;
+      }
+      const select = UI.elements.deviceSelect;
+      const options = cameraOptions(browserDevices, systemDevices);
+      if (select) {
+        select.innerHTML = '';
+        options.forEach(opt => select.appendChild(opt));
+        select.selectedIndex = choice
+          ? options.findIndex(matchesChoice)
+          : options.length ? pickPreferredCameraIndex(options) : -1;
+
+        if (state.connectionStatus === 'idle') {
+          if (!select.value) UI.setStatus(UI.t(choice ? 'status.missingCamera' : 'status.noDevices'), 'warn');
+          else if (browserDevices.some(d => !d.label) && !choice) UI.setStatus(UI.t('status.unauthorized'));
+          else UI.setStatus(UI.t('status.ready'));
         }
       }
-
-      const previousValue = UI.elements.deviceSelect ? UI.elements.deviceSelect.value || '' : '';
-      if (UI.elements.deviceSelect) {
-        UI.elements.deviceSelect.innerHTML = '';
-
-        browserDevices.forEach((d, idx) => {
-          const opt = document.createElement('option');
-          opt.value = `webrtc:${d.deviceId}`;
-          opt.textContent = d.label || UI.t('device.needAuth', { index: idx + 1 });
-          opt.dataset.type = 'webrtc';
-          opt.dataset.label = d.label || UI.t('device.fallback', { index: idx + 1 });
-          UI.elements.deviceSelect.appendChild(opt);
-        });
-
-        systemDevices.forEach((sys) => {
-          const sysLower = sys.label.toLowerCase();
-          const existsInBrowser = browserDevices.some((b) => {
-            if (!b.label) return false;
-            const bLower = b.label.toLowerCase();
-            return bLower.includes(sysLower) || sysLower.includes(bLower);
-          });
-
-          if (!existsInBrowser) {
-            const opt = document.createElement('option');
-            opt.value = `native:${sys.index}`;
-            opt.textContent = UI.t('device.nativePrefix', { label: sys.label });
-            opt.dataset.type = 'native';
-            opt.dataset.index = sys.index;
-            opt.dataset.label = sys.label;
-            UI.elements.deviceSelect.appendChild(opt);
-          }
-        });
-
-        if (UI.elements.deviceSelect.options.length === 0) {
-          const opt = document.createElement('option');
-          opt.value = '';
-          opt.textContent = UI.t('device.none');
-          UI.elements.deviceSelect.appendChild(opt);
-
-          UI.setStatus(UI.t('status.noDevices'), 'warn');
-          UI.log(UI.t('device.iphoneHelp'), 'warn');
-        } else {
-          let bestIndex = -1;
-          if (previousValue) {
-            for (let i = 0; i < UI.elements.deviceSelect.options.length; i++) {
-              if (UI.elements.deviceSelect.options[i].value === previousValue) {
-                bestIndex = i;
-                break;
-              }
-            }
-          }
-          if (bestIndex === -1) {
-            bestIndex = pickPreferredCameraIndex(UI.elements.deviceSelect.options);
-          }
-          UI.elements.deviceSelect.selectedIndex = bestIndex;
-
-          const hasUnauthorised = browserDevices.some((d) => !d.label);
-          if (hasUnauthorised && !silent) {
-            UI.setStatus(UI.t('status.unauthorized'), 'normal');
-          }
-        }
-      }
-
-      if (!silent && UI.elements.deviceSelect) {
-        UI.log(UI.t('log.merged', { count: UI.elements.deviceSelect.options.length }));
-      }
+      if (!silent) UI.log(UI.t('log.merged', { count: options.length }));
 
       updateResolutionSelectState();
 
@@ -752,18 +774,15 @@
       syncCameraUiChrome();
 
       return {
-        deviceValues: UI.elements.deviceSelect
-          ? Array.from(UI.elements.deviceSelect.options).map((o) => o.value)
-          : [],
-        deviceLabels: UI.elements.deviceSelect
-          ? Array.from(UI.elements.deviceSelect.options).map((o) => o.textContent)
-          : [],
+        deviceValues: options.map(o => o.dataset.key),
+        deviceLabels: options.map(o => o.textContent),
         hasIphone,
         hasIphoneInSystem,
         hasIphoneInBrowser,
       };
     } catch (err) {
-      UI.setStatus(UI.t('status.detectError', { message: err.message }), 'error');
+      if (UI.elements.deviceSelect) UI.elements.deviceSelect.selectedIndex = -1;
+      UI.log(UI.t('status.detectError', { message: err.message }), 'error');
       return { deviceValues: [], deviceLabels: [], hasIphone: false };
     }
   }
@@ -771,12 +790,12 @@
   function updateResolutionSelectState() {
     if (!UI.elements.deviceSelect || !UI.elements.resolutionMode) return;
     const selectedOption = UI.elements.deviceSelect.selectedOptions[0];
-    if (!selectedOption || !selectedOption.value) {
+    if (!state.currentDeviceType && !selectedOption?.value) {
       UI.elements.resolutionMode.disabled = false;
       UI.elements.resolutionMode.title = '';
       return;
     }
-    const isNative = selectedOption.value.startsWith('native:');
+    const isNative = (state.currentDeviceType || selectedOption.dataset.type) === 'native';
     UI.elements.resolutionMode.disabled = isNative;
     UI.elements.resolutionMode.title = isNative
       ? UI.t('settings.resolutionNativeLocked')
@@ -789,7 +808,8 @@
     for (let i = 0; i < options.length; i++) {
       const text = options[i].textContent || '';
       let score = 99;
-      if (/openaicam/i.test(text)) score = 0;
+      if (isDesk(text)) score = -1;
+      else if (/openaicam/i.test(text)) score = 0;
       else if (/iphone/i.test(text)) score = 1;
       else if (/usb\s*camera/i.test(text)) score = 2;
       if (score < bestScore) {
@@ -859,14 +879,31 @@
       teardownActiveSession({ silent: true, preserveStatus: true, nextStatus: 'idle' });
       if (gen !== state.sessionGeneration) return;
 
-      const selectedOption = UI.elements.deviceSelect && UI.elements.deviceSelect.selectedOptions[0];
-      if (!selectedOption || !selectedOption.value) {
-        setConnectionStatus('idle', { firstFrameReady: false });
-        UI.setStatus(UI.t('status.pickCamera'), 'warn');
-        UI.showToast(UI.t('status.pickCamera'), 'error');
+      const select = UI.elements.deviceSelect;
+      const initial = select?.selectedOptions[0];
+      // Resolve the transport and current index again immediately before opening.
+      if (!initial?.value || initial.dataset.key) {
+        setConnectionStatus('connecting');
+        await runScan({ silent: true, starting: true }, abortController.signal);
+        if (gen !== state.sessionGeneration) return;
+      }
+      const selectedOption = select?.selectedOptions[0];
+      if (!selectedOption?.value) {
+        setConnectionStatus('idle');
+        const message = UI.t(choice ? 'status.missingCamera' : 'status.noDevices');
+        UI.setStatus(message, 'warn');
+        UI.showToast(message, 'error');
         return;
       }
 
+      choice = selectedOption.dataset;
+      if (choice.key?.startsWith('scan:')) scanNumber++;
+      UI.log(`Camera: ${choice.type} (${choice.label})`);
+      frameTimer = setTimeout(() => {
+        if (gen === state.sessionGeneration && state.connectionStatus === 'connecting') {
+          handleSessionError(UI.t('status.noFrame', { label: state.currentDeviceLabel }), gen);
+        }
+      }, 15000);
       const value = selectedOption.value;
       state.currentDeviceLabel = selectedOption.dataset.label || selectedOption.textContent || 'Unknown Camera';
 
@@ -919,6 +956,11 @@
       if (track.label) {
         state.currentDeviceLabel = track.label;
       }
+      // Permission can reveal the identity of a previously anonymous browser input.
+      const actualId = track.getSettings?.().deviceId;
+      if (actualId && !deviceId) {
+        choice = { key: 'view:' + normalizeLabel(track.label), browserId: actualId };
+      }
       detectDevices({ silent: true }).catch(() => {});
 
       // Explicit disconnect handling (never silently switch cameras)
@@ -963,7 +1005,7 @@
       };
       UI.elements.preview.onerror = () => {
         if (gen !== state.sessionGeneration || state.activeTrack !== track) return;
-        handleSessionError(UI.t('status.webrtcFailed', { message: 'Video playback error' }), gen);
+        handleSessionError(UI.t('status.noFrame', { label: state.currentDeviceLabel }), gen);
       };
       if (UI.elements.preview.readyState >= 2 && UI.elements.preview.videoWidth > 0) {
         await onFirstFrame();
@@ -1174,7 +1216,8 @@
     try {
       if (UI.elements.resolutionMode) UI.elements.resolutionMode.disabled = true;
 
-      const response = await raceWithAbort(
+      // Keep the response readable after cancellation to release a late session.
+      const data = await raceWithAbort(
         fetch('/api/native-preview/start', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -1182,23 +1225,14 @@
             deviceIndex,
             deviceLabel: state.currentDeviceLabel,
           }),
-          signal,
+        }).then(async response => {
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || UI.t('error.nativeSession'));
+          return result;
         }),
         signal,
-        async (lateResponse) => {
-          try {
-            if (lateResponse && lateResponse.ok) {
-              const lateData = await lateResponse.json();
-              if (lateData && lateData.sessionId) {
-                sendStopNativeSession(lateData.sessionId);
-              }
-            }
-          } catch (_) {}
-        }
+        late => sendStopNativeSession(late?.sessionId)
       );
-
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || UI.t('error.nativeSession'));
 
       if (gen !== state.sessionGeneration || signal.aborted) {
         if (data && data.sessionId) sendStopNativeSession(data.sessionId);
@@ -1229,6 +1263,10 @@
 
   function handleUnexpectedDisconnect(message, expectedGen) {
     if (expectedGen !== undefined && expectedGen !== state.sessionGeneration) return;
+    if (!state.firstFrameReady) {
+      handleSessionError(UI.t('status.noFrame', { label: state.currentDeviceLabel }), expectedGen);
+      return;
+    }
     UI.setStatus(message, 'error');
     UI.showToast(message, 'error');
     stop({ silent: true, preserveStatus: true, nextStatus: 'disconnected' });
@@ -1300,6 +1338,8 @@
 
     state.currentDeviceType = null;
     state.currentDeviceId = '';
+    state.currentDeviceLabel = '';
+    updateResolutionSelectState();
     state.sourceWidth = 0;
     state.sourceHeight = 0;
     state.lastQuality = { exposure: 'unknown', brightness: 0 };
@@ -1386,8 +1426,8 @@
       }
       if (UI.elements.actualResolution) {
         UI.elements.actualResolution.textContent = w && h
-          ? UI.t('res.nativeValue', { width: w, height: h })
-          : UI.t('res.nativeReading');
+          ? UI.t('res.actualValue', { width: w, height: h })
+          : UI.t('res.reading');
       }
     } else if (state.currentDeviceType === 'synthetic') {
       w = state.sourceWidth;
@@ -1680,10 +1720,6 @@
         UI.elements.shutterFlash.addEventListener('animationend', onFlashEnd);
       }
 
-      const subject = UI.elements.presetSubject ? UI.elements.presetSubject.value : 'none';
-      const difficulty = UI.elements.presetDifficulty ? UI.elements.presetDifficulty.value : 'none';
-      const notes = UI.elements.presetNotes ? UI.elements.presetNotes.value : '';
-
       const response = await fetch('/api/captures', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -1692,9 +1728,9 @@
           width: frame.width,
           height: frame.height,
           deviceLabel: state.currentDeviceLabel,
-          subject,
-          difficulty,
-          notes,
+          subject: 'none',
+          difficulty: 'none',
+          notes: '',
           quality: {
             exposure: state.lastQuality.exposure,
             brightness: state.lastQuality.brightness,
@@ -1782,6 +1818,7 @@
   root.CameraHandler = {
     state,
     detectDevices,
+    selectSource,
     start,
     stop,
     stopForUnload,

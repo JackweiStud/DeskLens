@@ -300,9 +300,6 @@ test('v1.1 UI contract: 04 SVG mark, neutral Start/Stop, no bottom path, latest 
 
   // 900px responsive media query
   assert.match(stylesCss, /@media \(max-width: 900px\)/);
-
-  // Optional archive labels default to unlabeled (none)
-  assert.match(indexHtml, /<option value="none" selected data-i18n="settings\.subject\.none">/);
 });
 
 test('end-to-end synthetic fixture runtime: mount, annotate, MRU actual-use, zoom/pan/rotate, view vs quality reset, and export', async () => {
