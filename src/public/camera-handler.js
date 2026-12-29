@@ -1183,7 +1183,7 @@
       while (true) {
         const result = await reader.read();
         if (gen !== state.sessionGeneration || signal.aborted) {
-          try { reader.cancel(); } catch (_) {}
+          try { await reader.cancel(); } catch (_) {}
           return;
         }
         if (result.done) {
@@ -1202,7 +1202,7 @@
       }
     } catch (err) {
       if (reader) {
-        try { reader.cancel(); } catch (_) {}
+        try { await reader.cancel(); } catch (_) {}
       }
       if (gen !== state.sessionGeneration || signal.aborted || isAbortError(err)) return;
       handleSessionError(UI.t('status.nativeFailed', { message: err.message }), gen);
@@ -1750,7 +1750,7 @@
       if (!response.ok) throw new Error(data.error || UI.t('error.save'));
 
       if (root.RecentHandler) {
-        root.RecentHandler.addRecentCapture(data, frame.imageData);
+        root.RecentHandler.addRecentCapture(data);
       }
 
       if (frame.isCropped && root.AnnotationHandler) {

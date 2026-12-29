@@ -546,12 +546,12 @@
     renderHistoryList();
   }
 
-  function addRecentCapture(payload, localImageData) {
+  function addRecentCapture(payload) {
     const imagePath = payload.relativeImagePath || payload.imagePath;
     const existed = items.some((it) => it.imagePath === imagePath);
     const entry = {
       imagePath,
-      imageSrc: localImageData || payload.imageUrl,
+      imageSrc: payload.imageUrl,
       dateDir: String(imagePath || '').split('/')[0],
       capturedAt: (payload.meta && payload.meta.captured_at) || new Date().toISOString(),
       meta: payload.meta || {},

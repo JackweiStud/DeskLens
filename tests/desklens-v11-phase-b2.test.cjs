@@ -798,6 +798,9 @@ test('UI & frontend runtime: Settings-only folder change, cross-day History pagi
   assert.equal(fullOk.copied, true);
   assert.equal(fullOk.isCropped, false);
   assert.equal(capturePostCount, 1);
+  // History references the saved archive, not a second in-memory full image.
+  const newEntry = sandbox.RecentHandler.getItems()[0];
+  assert.equal(newEntry.imageSrc, '/captures/' + newEntry.imagePath);
 
   // Test full Capture when clipboard fails: saved=true, copied=false, retry button copies WITHOUT duplicate archive!
   shouldFailClipboard = true;

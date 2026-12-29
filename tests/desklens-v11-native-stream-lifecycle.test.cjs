@@ -1085,3 +1085,40 @@ test('native index reuse does not suppress an explicit switch or restart the sam
   assert.equal(el('deviceTriggerLabel').textContent, 'iPhone Desk View Camera');
   await click('stopCameraButton');
 });
+
+test('intentional native cancellation handles an errored reader without an unhandled rejection', async () => {
+  let streamStarted = false;
+  const stopCalls = [];
+  const rt = createClientRuntime({
+    fetchImpl: async (url, init = {}) => {
+      if (url === '/api/native-preview/start') return {
+        ok: true, status: 201, json: async () => ({
+          sessionId: 'abort-regression', deviceIndex: 1,
+          streamUrl: '/api/native-preview/stream?sessionId=abort-regression',
+        }),
+      };
+      if (String(url).startsWith('/api/native-preview/stream')) {
+        streamStarted = true;
+        const stream = new ReadableStream({
+          start(controller) {
+            init.signal.addEventListener('abort', () => controller.error(init.signal.reason), { once: true });
+          },
+        });
+        return { ok: true, status: 200, body: stream };
+      }
+      if (url === '/api/native-preview/stop') {
+        stopCalls.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ stopped: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ devices: [] }) };
+    },
+  });
+  rt.selectDeviceOption({ value: 'native:1', label: 'Synthetic Camera', type: 'native' });
+  await rt.sandbox.CameraHandler.start();
+  await flushMicrotasks();
+  assert.equal(streamStarted, true);
+  await rt.sandbox.CameraHandler.stop();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(rt.sandbox.CameraHandler.state.connectionStatus, 'idle');
+  assert.deepEqual(stopCalls, [{ sessionId: 'abort-regression' }]);
+});
