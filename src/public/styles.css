@@ -1088,6 +1088,30 @@ body.clean-mode.clean-annotating .left-toolbar {
   color: var(--danger-red);
 }
 
+.history-load-more-btn {
+  width: 100%;
+  margin-top: 6px;
+  height: 30px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: #f8fafc;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.history-load-more-btn:hover:not(:disabled) {
+  background: #eff6ff;
+  border-color: rgba(26, 107, 255, 0.25);
+  color: var(--accent-blue);
+}
+
+.history-load-more-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .history-popover-note {
   padding: 6px 12px;
   font-size: 11px;
@@ -1244,6 +1268,76 @@ body.fullscreen-work-mode .quality-popover {
 .settings-meta-row {
   font-size: 11.5px;
   color: var(--text-secondary);
+}
+
+.settings-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.settings-path-box {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: #f8fafc;
+  border: 1px solid var(--border-subtle);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--text-primary);
+  word-break: break-all;
+  line-height: 1.4;
+  user-select: text;
+}
+
+.save-folder-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.settings-path-input {
+  width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+}
+
+.save-folder-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.save-folder-editor-spacer {
+  flex: 1 1 auto;
+}
+
+.primary-compact-btn {
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--accent-blue);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.primary-compact-btn:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+
+.primary-compact-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.settings-error-text {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--danger-red);
+  line-height: 1.4;
 }
 
 .segmented-control {

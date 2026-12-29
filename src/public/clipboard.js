@@ -45,11 +45,18 @@
   }
 
   async function copyImageSource(source) {
-    const blob = typeof source === 'string' && source.startsWith('data:')
-      ? dataUrlToBlob(source)
-      : source instanceof Blob
-        ? source
-        : await (await fetch(source)).blob();
+    let blob;
+    if (typeof source === 'string' && source.startsWith('data:')) {
+      blob = dataUrlToBlob(source);
+    } else if (source instanceof Blob) {
+      blob = source;
+    } else {
+      const response = await fetch(source);
+      if (!response.ok) {
+        throw new Error(`Failed to fetch image (HTTP ${response.status})`);
+      }
+      blob = await response.blob();
+    }
     const pngBlob = await blobToPngBlob(blob);
     await copyPngBlob(pngBlob);
     return pngBlob;

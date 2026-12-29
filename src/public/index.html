@@ -416,12 +416,27 @@
               </section>
 
               <!-- Save Folder -->
-              <section class="settings-section">
+              <section class="settings-section" id="saveFolderSection">
                 <div class="settings-row-between">
                   <span class="settings-label" data-i18n="settings.saveFolder">Save folder</span>
-                  <button id="settingsOpenFolderButton" type="button" class="popover-link-btn" data-i18n="btn.openFolder">Open archive</button>
+                  <div class="settings-inline-actions">
+                    <button id="changeSaveFolderButton" type="button" class="popover-link-btn" data-i18n="settings.changeFolder">Change</button>
+                    <button id="settingsOpenFolderButton" type="button" class="popover-link-btn" data-i18n="btn.openFolder">Open archive</button>
+                  </div>
                 </div>
-                <p class="settings-note" data-i18n="settings.saveFolderPhaseB">Default captures folder (custom folder picker planned for Phase B)</p>
+                <div id="saveFolderDisplay" class="settings-path-box" title="">--</div>
+                <p id="saveFolderSourceNote" class="settings-note" hidden></p>
+                <div id="saveFolderEditor" class="save-folder-editor" hidden>
+                  <input id="saveFolderInput" type="text" class="styled-input settings-path-input" data-i18n-placeholder="settings.saveFolderPlaceholder" placeholder="/absolute/path/to/folder" autocomplete="off" spellcheck="false" />
+                  <div class="save-folder-editor-actions">
+                    <button id="pickSaveFolderButton" type="button" class="neutral-btn compact-btn" hidden data-i18n="settings.browseFolder">Browse…</button>
+                    <button id="resetSaveFolderButton" type="button" class="neutral-btn compact-btn" hidden data-i18n="settings.resetFolder">Default</button>
+                    <div class="save-folder-editor-spacer"></div>
+                    <button id="cancelSaveFolderButton" type="button" class="neutral-btn compact-btn" data-i18n="crop.cancel">Cancel</button>
+                    <button id="applySaveFolderButton" type="button" class="primary-compact-btn" data-i18n="settings.applyFolder">Save</button>
+                  </div>
+                  <p id="saveFolderError" class="settings-error-text" role="alert" hidden></p>
+                </div>
               </section>
 
               <!-- Camera Resolution & Hardware Summary -->
@@ -518,10 +533,11 @@
           <!-- Floating History Popover -->
           <div id="historyPopover" class="floating-popover history-popover" role="dialog" data-i18n-aria="btn.historyTitle" aria-label="Recent captures history" hidden>
             <div class="history-list-scroll">
-              <div id="recentEmptyHint" class="popover-empty" data-i18n="recent.empty">No captures yet today</div>
+              <div id="recentEmptyHint" class="popover-empty" data-i18n="recent.empty">No captures yet</div>
               <ol id="recentList" class="history-list"></ol>
+              <button id="historyLoadMoreBtn" type="button" class="history-load-more-btn" hidden data-i18n="recent.loadMore">Load older captures</button>
             </div>
-            <div class="history-popover-note" data-i18n="recent.archiveNote">Showing today’s captures · Open archive for older dates</div>
+            <div class="history-popover-note" data-i18n="recent.archiveNote">All dates · Right-click to copy · Double-click to open</div>
             <button id="openFolderButton" type="button" class="history-archive-btn">
               <svg width="16" height="16" viewBox="0 0 18 18" fill="none" aria-hidden="true">
                 <path d="M2.5 5.2C2.5 4.3 3.2 3.5 4.2 3.5H7L8.4 5H13.8C14.8 5 15.5 5.8 15.5 6.7V13C15.5 13.9 14.8 14.7 13.8 14.7H4.2C3.2 14.7 2.5 13.9 2.5 13V5.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />

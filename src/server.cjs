@@ -6,13 +6,18 @@ const os = require('node:os');
 const path = require('node:path');
 const { URL } = require('node:url');
 
-const { createCaptureStore, formatDateDir, resolveOutputDir } = require('./capture-store.cjs');
-const { safeJoin, toPosixRelative } = require('./path-utils.cjs');
+const {
+  createCaptureStore,
+  createSettingsManager,
+  formatDateDir,
+  resolveConfigPath,
+  resolveOutputDir,
+  validateWritableDirectory,
+} = require('./capture-store.cjs');
+const { isInsideRoot, lstatSafe, realpathSafe, resolveSafeCapturePath, safeJoin, toPosixRelative } = require('./path-utils.cjs');
 const { isAvfoundationSupported, openTarget } = require('./os-open.cjs');
 
-const outputDir = resolveOutputDir();
 const publicDir = path.join(__dirname, 'public');
-const store = createCaptureStore({ outputDir });
 const port = Number(process.env.PORT || 8731);
 const NATIVE_PREVIEW_BOUNDARY = 'desklens-frame';
 const DEFAULT_NATIVE_PREVIEW_FPS = 20;
@@ -73,139 +78,146 @@ function decodeDataUrl(dataUrl) {
   };
 }
 
-function resolveCapturePath(filePath) {
-  return safeJoin(store.outputDir, filePath);
+function isLoopbackHostname(hostname) {
+  const lower = String(hostname || '').toLowerCase();
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '[::1]' || lower === '::1';
 }
 
-function serveFile(res, filePath) {
+function parseHostHeader(hostHeader) {
+  if (typeof hostHeader !== 'string' || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?$/i.test(hostHeader.trim())) return null;
+  try {
+    const parsed = new URL(`http://${hostHeader.trim()}`);
+    if (!isLoopbackHostname(parsed.hostname)) return null;
+    return {
+      host: parsed.host.toLowerCase(),
+      hostname: parsed.hostname.toLowerCase(),
+      port: parsed.port || '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function validateLocalMutationRequest(req) {
+  const hostInfo = parseHostHeader(req.headers && req.headers.host);
+  if (!hostInfo) {
+    return { ok: false, status: 403, error: 'Mutation requests are only allowed on loopback hosts.' };
+  }
+
+  const fetchSite = req.headers && req.headers['sec-fetch-site'];
+  if (typeof fetchSite === 'string' && fetchSite.trim()) {
+    const normalized = fetchSite.trim().toLowerCase();
+    if (normalized !== 'same-origin' && normalized !== 'none') {
+      return { ok: false, status: 403, error: 'Cross-site mutation requests are forbidden.' };
+    }
+  }
+
+  const origin = req.headers && req.headers.origin;
+  if (typeof origin === 'string' && origin.trim()) {
+    let originUrl;
+    try {
+      originUrl = new URL(origin.trim());
+    } catch {
+      return { ok: false, status: 403, error: 'Invalid request origin.' };
+    }
+    if (
+      originUrl.protocol !== 'http:'
+      || !isLoopbackHostname(originUrl.hostname)
+      || originUrl.host.toLowerCase() !== hostInfo.host
+    ) {
+      return { ok: false, status: 403, error: 'Same-origin local request required.' };
+    }
+  } else {
+    const referer = req.headers && req.headers.referer;
+    if (typeof referer === 'string' && referer.trim()) {
+      let refUrl;
+      try {
+        refUrl = new URL(referer.trim());
+      } catch {
+        return { ok: false, status: 403, error: 'Invalid request referer.' };
+      }
+      if (
+        refUrl.protocol !== 'http:'
+        || !isLoopbackHostname(refUrl.hostname)
+        || refUrl.host.toLowerCase() !== hostInfo.host
+      ) {
+        return { ok: false, status: 403, error: 'Same-origin local request required.' };
+      }
+    }
+  }
+
+  const contentType = req.headers && req.headers['content-type'];
+  if (typeof contentType !== 'string' || !/^application\/json(?:\s*;|$)/i.test(contentType.trim())) {
+    return { ok: false, status: 415, error: 'Expected Content-Type: application/json.' };
+  }
+
+  return { ok: true };
+}
+
+async function readJsonObjectBody(req, limitBytes = 1024 * 1024) {
+  const raw = await readRequestBody(req, limitBytes);
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    const err = new Error('Request body must be valid JSON.');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const err = new Error('Request body must be a JSON object.');
+    err.statusCode = 400;
+    throw err;
+  }
+  return parsed;
+}
+
+function isNativeFolderPickerSupported(env = process.env, platform = process.platform) {
+  if (platform !== 'darwin') return false;
+  if (env && (env.DESKLENS_DISABLE_OS_PICKER === '1' || env.NODE_ENV === 'test')) return false;
+  return true;
+}
+
+function pickFolderMacOs() {
+  return new Promise((resolve, reject) => {
+    childProcess.execFile(
+      'osascript',
+      ['-e', 'POSIX path of (choose folder with prompt "Choose DeskLens save folder")'],
+      { timeout: 60000 },
+      (error, stdout, stderr) => {
+        if (error) {
+          const msg = `${error.message || ''} ${stderr || ''}`;
+          if (msg.includes('-128') || /User canceled/i.test(msg)) {
+            resolve({ cancelled: true });
+            return;
+          }
+          reject(new Error(stderr ? stderr.trim() : error.message));
+          return;
+        }
+        const chosen = String(stdout || '').trim().replace(/\/+$/, '') || '/';
+        resolve({ cancelled: false, path: chosen });
+      }
+    );
+  });
+}
+
+function serveFile(res, filePath, { noStore = false } = {}) {
   fs.stat(filePath, (statError, stat) => {
     if (statError || !stat.isFile()) {
       sendError(res, 404, 'Not found');
       return;
     }
     const extension = path.extname(filePath).toLowerCase();
-    res.writeHead(200, {
+    const headers = {
       'content-type': contentTypes[extension] || 'application/octet-stream',
       'content-length': stat.size,
-    });
+    };
+    if (noStore) {
+      headers['cache-control'] = 'no-store';
+    }
+    res.writeHead(200, headers);
     fs.createReadStream(filePath).pipe(res);
   });
-}
-
-async function handleCapture(req, res) {
-  try {
-    const body = JSON.parse(await readRequestBody(req));
-    const { mimeType, imageBuffer } = decodeDataUrl(body.imageData);
-    const result = await store.saveCapture({
-      imageBuffer,
-      mimeType,
-      deviceLabel: body.deviceLabel || 'Unknown Camera',
-      width: Number(body.width),
-      height: Number(body.height),
-      quality: body.quality || {},
-      subject: body.subject,
-      difficulty: body.difficulty,
-      notes: body.notes,
-    });
-    sendJson(res, 201, {
-      imagePath: result.relativeImagePath,
-      metaPath: result.relativeMetaPath,
-      imageUrl: `/captures/${result.relativeImagePath}`,
-      meta: result.meta,
-    });
-  } catch (error) {
-    sendError(res, 400, error.message);
-  }
-}
-
-async function handleDeleteCapture(req, res) {
-  try {
-    const body = JSON.parse(await readRequestBody(req, 1024 * 1024));
-    const imageFilePath = resolveCapturePath(body.filePath);
-    if (!imageFilePath) {
-      sendError(res, 400, 'Invalid file path or permission denied');
-      return;
-    }
-
-    const parsedPath = path.parse(imageFilePath);
-    const metaFilePath = path.join(parsedPath.dir, `${parsedPath.name}.json`);
-
-    let deletedCount = 0;
-    if (fs.existsSync(imageFilePath)) {
-      fs.unlinkSync(imageFilePath);
-      deletedCount++;
-    }
-    if (fs.existsSync(metaFilePath)) {
-      fs.unlinkSync(metaFilePath);
-      deletedCount++;
-    }
-
-    sendJson(res, 200, { success: true, deleted: imageFilePath, deletedCount });
-  } catch (error) {
-    sendError(res, 400, error.message);
-  }
-}
-
-// 列出"今天"目录下的拍摄记录，按 mtime 倒序，最多 limit 条
-// 只扫今天目录是有意 trade-off：刷新页面 = 看刚拍的，跨零点拍的看不到（接受）
-function handleListCaptures(url, res) {
-  try {
-    const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit')) || 10));
-    const todayDir = path.join(store.outputDir, formatDateDir(new Date()));
-
-    if (!fs.existsSync(todayDir)) {
-      sendJson(res, 200, { items: [] });
-      return;
-    }
-
-    const items = [];
-    for (const name of fs.readdirSync(todayDir)) {
-      if (!/\.(jpg|jpeg|png)$/i.test(name)) continue;
-      const imagePath = path.join(todayDir, name);
-      const metaPath = path.join(todayDir, `${path.parse(name).name}.json`);
-      const stat = fs.statSync(imagePath);
-
-      let meta = {};
-      if (fs.existsSync(metaPath)) {
-        try { meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')); } catch (_) {}
-      }
-
-      const relativeImagePath = toPosixRelative(store.outputDir, imagePath);
-      items.push({
-        imagePath: relativeImagePath,
-        relativeImagePath,
-        url: `/captures/${relativeImagePath}`,
-        meta,
-        mtime: stat.mtimeMs,
-      });
-    }
-
-    items.sort((a, b) => b.mtime - a.mtime); // 时间倒序，最新在前
-    sendJson(res, 200, { items: items.slice(0, limit) });
-  } catch (error) {
-    sendError(res, 500, error.message);
-  }
-}
-
-function handleOpenScans(res) {
-  fs.mkdirSync(store.outputDir, { recursive: true });
-  openTarget(childProcess, store.outputDir, { folder: true });
-  sendJson(res, 200, { opened: store.outputDir });
-}
-
-async function handleOpenFile(req, res) {
-  try {
-    const body = JSON.parse(await readRequestBody(req, 1024 * 1024));
-    const filePath = resolveCapturePath(body.filePath);
-    if (!filePath || !fs.existsSync(filePath)) {
-      sendError(res, 404, 'File not found or invalid path');
-      return;
-    }
-    openTarget(childProcess, filePath);
-    sendJson(res, 200, { opened: filePath });
-  } catch (error) {
-    sendError(res, 400, error.message);
-  }
 }
 
 function parseAvfoundationVideoDevices(output) {
@@ -401,7 +413,7 @@ async function readImageDimensions(imagePath) {
   return parseFfprobeDimensions(stdout);
 }
 
-async function captureAvfoundationFrame({ deviceIndex, deviceLabel, subject, difficulty, notes }) {
+async function captureAvfoundationFrame({ store: targetStore, deviceIndex, deviceLabel, subject, difficulty, notes }) {
   if (!Number.isInteger(deviceIndex) || deviceIndex < 0) {
     throw new Error('deviceIndex must be a non-negative integer');
   }
@@ -417,7 +429,7 @@ async function captureAvfoundationFrame({ deviceIndex, deviceLabel, subject, dif
     );
     const imageBuffer = fs.readFileSync(tempImagePath);
     const dimensions = await readImageDimensions(tempImagePath);
-    return await store.saveCapture({
+    return await targetStore.saveCapture({
       imageBuffer,
       mimeType: 'image/jpeg',
       deviceLabel: deviceLabel || `AVFoundation Camera ${deviceIndex}`,
@@ -455,32 +467,6 @@ async function handleSystemCameras(res) {
     devices: result.devices,
     warning: result.devices.length === 0 ? result.error : '',
   });
-}
-
-async function handleNativeCapture(req, res) {
-  if (!isAvfoundationSupported()) {
-    rejectUnsupportedAvfoundation(res);
-    return;
-  }
-  try {
-    const body = JSON.parse(await readRequestBody(req, 1024 * 1024));
-    const deviceIndex = Number(body.deviceIndex);
-    const result = await captureAvfoundationFrame({
-      deviceIndex,
-      deviceLabel: body.deviceLabel || `AVFoundation Camera ${deviceIndex}`,
-      subject: body.subject,
-      difficulty: body.difficulty,
-      notes: body.notes,
-    });
-    sendJson(res, 201, {
-      imagePath: result.relativeImagePath,
-      metaPath: result.relativeMetaPath,
-      imageUrl: `/captures/${result.relativeImagePath}`,
-      meta: result.meta,
-    });
-  } catch (error) {
-    sendError(res, 400, error.stderr || error.message);
-  }
 }
 
 function createNativePreviewManager({
@@ -856,187 +842,467 @@ function createNativePreviewManager({
   };
 }
 
-const nativePreviewManager = createNativePreviewManager();
-
-function startNativePreviewSession({ deviceIndex, deviceLabel }) {
-  return nativePreviewManager.startSession({ deviceIndex, deviceLabel });
-}
-
-function stopNativePreviewSession(sessionId) {
-  return nativePreviewManager.stopSession(sessionId);
-}
-
-async function handleStartNativePreview(req, res) {
-  if (!isAvfoundationSupported()) {
-    rejectUnsupportedAvfoundation(res);
-    return;
-  }
-  try {
-    const body = JSON.parse(await readRequestBody(req, 1024 * 1024));
-    const deviceIndex = Number(body.deviceIndex);
-    const session = startNativePreviewSession({
-      deviceIndex,
-      deviceLabel: body.deviceLabel || `AVFoundation Camera ${deviceIndex}`,
-    });
-    sendJson(res, 201, {
-      sessionId: session.id,
-      deviceIndex: session.deviceIndex,
-      deviceLabel: session.deviceLabel,
-      fps: session.fps,
-      streamUrl: `/api/native-preview/stream?sessionId=${encodeURIComponent(session.id)}`,
-      frameUrl: `/api/native-preview/frame?sessionId=${encodeURIComponent(session.id)}`,
-    });
-  } catch (error) {
-    sendError(res, 400, error.message);
-  }
-}
-
-async function handleStopNativePreview(req, res) {
-  try {
-    const rawBody = await readRequestBody(req, 1024 * 1024);
-    const body = rawBody.trim() ? JSON.parse(rawBody) : {};
-    const stopped = body.sessionId ? stopNativePreviewSession(body.sessionId) : false;
-    sendJson(res, 200, { stopped });
-  } catch (error) {
-    sendError(res, 400, error.message);
-  }
-}
-
-function handleNativePreviewStream(url, req, res) {
-  const sessionId = url.searchParams.get('sessionId');
-  const session = nativePreviewManager.getSession(sessionId);
-  if (!session || session.closed) {
-    sendError(res, 404, 'Native preview session not found');
-    return;
-  }
-  nativePreviewManager.attachStream(sessionId, req, res);
-}
-
-function handleNativePreviewFrame(url, res) {
-  const sessionId = url.searchParams.get('sessionId');
-  const session = nativePreviewManager.touchSession(sessionId);
-  if (!session) {
-    sendError(res, 404, 'Native preview session not found');
-    return;
-  }
-  if (!session.latestFrame) {
-    sendError(res, 425, session.stderr || 'Native preview frame is not ready');
-    return;
-  }
-
-  res.writeHead(200, {
-    'content-type': 'image/jpeg',
-    'content-length': session.latestFrame.length,
-    'cache-control': 'no-store, no-cache, must-revalidate',
+function createDeskLensApp({
+  env = process.env,
+  configPath = resolveConfigPath(env),
+  defaultOutputDir,
+  now = () => new Date(),
+  openTargetFn = (target, opts) => openTarget(childProcess, target, opts),
+  pickFolderFn = pickFolderMacOs,
+  pickerSupported = isNativeFolderPickerSupported(env),
+  previewManager = createNativePreviewManager(),
+} = {}) {
+  const settingsManager = createSettingsManager({
+    env,
+    configPath,
+    defaultOutputDir,
   });
-  res.end(session.latestFrame);
-}
+  const appStore = createCaptureStore({
+    outputDir: settingsManager.getOutputDir(),
+    now,
+  });
 
-function handleNativePreview(url, req, res) {
-  if (!isAvfoundationSupported()) {
-    rejectUnsupportedAvfoundation(res);
-    return;
-  }
-  const deviceIndex = Number(url.searchParams.get('deviceIndex'));
-  if (!Number.isInteger(deviceIndex) || deviceIndex < 0) {
-    sendError(res, 400, 'deviceIndex must be a non-negative integer');
-    return;
-  }
-  const deviceLabel = url.searchParams.get('deviceLabel') || undefined;
-  const session = nativePreviewManager.startSession({ deviceIndex, deviceLabel });
-  nativePreviewManager.attachStream(session.id, req, res, { stopOnDisconnect: true });
-}
-
-const server = http.createServer((req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-
-  if (req.method === 'POST' && url.pathname === '/api/captures') {
-    handleCapture(req, res);
-    return;
+  function resolveCapturePath(filePath, { mustExist = true } = {}) {
+    const resolved = appStore.resolveCapture(filePath, { mustExist });
+    return resolved ? resolved.imagePath : null;
   }
 
-  if (req.method === 'GET' && url.pathname === '/api/captures') {
-    handleListCaptures(url, res);
-    return;
+  function requireLocalMutation(req, res) {
+    const check = validateLocalMutationRequest(req);
+    if (!check.ok) {
+      sendError(res, check.status, check.error);
+      return false;
+    }
+    return true;
   }
 
-  if (req.method === 'DELETE' && url.pathname === '/api/captures') {
-    handleDeleteCapture(req, res);
-    return;
+  function handleGetSettings(res) {
+    sendJson(res, 200, {
+      ...settingsManager.getSettings(),
+      pickerSupported: Boolean(pickerSupported),
+    });
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/open-scans') {
-    handleOpenScans(res);
-    return;
+  async function handleUpdateSettings(req, res) {
+    if (!requireLocalMutation(req, res)) return;
+    try {
+      const body = await readJsonObjectBody(req, 64 * 1024);
+      let updated;
+      if (body.reset === true) {
+        updated = settingsManager.resetOutputDir();
+      } else {
+        updated = settingsManager.setOutputDir(body.outputDir);
+      }
+      appStore.setOutputDir(updated.outputDir);
+      sendJson(res, 200, {
+        ...updated,
+        pickerSupported: Boolean(pickerSupported),
+      });
+    } catch (error) {
+      sendJson(res, error.statusCode || 400, {
+        error: error.message,
+        code: error.code || 'invalid_settings',
+      });
+    }
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/open-file') {
-    handleOpenFile(req, res);
-    return;
+  async function handlePickFolder(req, res) {
+    if (!requireLocalMutation(req, res)) return;
+    try {
+      await readJsonObjectBody(req, 16 * 1024);
+      if (!pickerSupported) {
+        sendError(res, 400, 'Native folder picker is not available in this environment.');
+        return;
+      }
+      const picked = await pickFolderFn();
+      if (!picked || picked.cancelled) {
+        sendJson(res, 200, { cancelled: true });
+        return;
+      }
+      sendJson(res, 200, { cancelled: false, path: picked.path });
+    } catch (error) {
+      sendError(res, 400, error.message);
+    }
   }
 
-  if (req.method === 'GET' && url.pathname === '/api/system-cameras') {
-    handleSystemCameras(res);
-    return;
+  async function handleCapture(req, res) {
+    if (!requireLocalMutation(req, res)) return;
+    try {
+      const body = await readJsonObjectBody(req, 25 * 1024 * 1024);
+      const { mimeType, imageBuffer } = decodeDataUrl(body.imageData);
+      const result = await appStore.saveCapture({
+        imageBuffer,
+        mimeType,
+        deviceLabel: body.deviceLabel || 'Unknown Camera',
+        width: Number(body.width),
+        height: Number(body.height),
+        quality: body.quality || {},
+        subject: body.subject,
+        difficulty: body.difficulty,
+        notes: body.notes,
+      });
+      sendJson(res, 201, {
+        imagePath: result.relativeImagePath,
+        metaPath: result.relativeMetaPath,
+        imageUrl: `/captures/${result.relativeImagePath}`,
+        meta: result.meta,
+      });
+    } catch (error) {
+      sendError(res, error.statusCode || 400, error.message);
+    }
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/native-captures') {
-    handleNativeCapture(req, res);
-    return;
+  async function handleDeleteCapture(req, res) {
+    if (!requireLocalMutation(req, res)) return;
+    try {
+      const body = await readJsonObjectBody(req, 1024 * 1024);
+      const candidate = appStore.resolveCapture(body.filePath, { mustExist: false });
+      if (!candidate) {
+        sendError(res, 400, 'Invalid file path or permission denied');
+        return;
+      }
+      const deleted = appStore.deleteCapture(body.filePath);
+      if (!deleted) {
+        sendError(res, 404, 'Capture file not found');
+        return;
+      }
+      sendJson(res, 200, {
+        success: true,
+        deleted: deleted.deleted,
+        relativeImagePath: deleted.relativeImagePath,
+        deletedCount: deleted.deletedCount,
+      });
+    } catch (error) {
+      sendError(res, error.statusCode || 400, error.message);
+    }
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/native-preview/start') {
-    handleStartNativePreview(req, res);
-    return;
+  function handleListCaptures(url, res) {
+    try {
+      const rawLimit = url.searchParams.get('limit');
+      const rawOffset = url.searchParams.get('offset');
+      const limit = rawLimit !== null ? Number(rawLimit) : 20;
+      const offset = rawOffset !== null ? Number(rawOffset) : 0;
+      const page = appStore.listCaptures({ limit, offset });
+      sendJson(res, 200, {
+        ...page,
+        outputDir: appStore.outputDir,
+      });
+    } catch (error) {
+      sendError(res, 500, error.message);
+    }
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/native-preview/stop') {
-    handleStopNativePreview(req, res);
-    return;
+  async function handleOpenScans(req, res) {
+    if (!requireLocalMutation(req, res)) return;
+    try {
+      await readJsonObjectBody(req, 16 * 1024);
+      const activeDir = appStore.outputDir;
+      const currentSettings = settingsManager.getSettings();
+      if (currentSettings.source === 'default' && !fs.existsSync(activeDir)) {
+        fs.mkdirSync(activeDir, { recursive: true });
+      }
+      const check = validateWritableDirectory(activeDir);
+      if (!check.ok) {
+        sendError(res, 400, `Save folder is not accessible: ${check.error}`);
+        return;
+      }
+      openTargetFn(check.canonicalPath, { folder: true });
+      sendJson(res, 200, { opened: check.canonicalPath });
+    } catch (error) {
+      sendError(res, error.statusCode || 400, error.message);
+    }
   }
 
-  if (req.method === 'GET' && url.pathname === '/api/native-preview/stream') {
-    handleNativePreviewStream(url, req, res);
-    return;
+  async function handleOpenFile(req, res) {
+    if (!requireLocalMutation(req, res)) return;
+    try {
+      const body = await readJsonObjectBody(req, 1024 * 1024);
+      const candidate = appStore.resolveCapture(body.filePath, { mustExist: false });
+      if (!candidate) {
+        sendError(res, 400, 'Invalid file path or permission denied');
+        return;
+      }
+      const resolved = appStore.resolveCapture(body.filePath, { mustExist: true });
+      if (!resolved) {
+        sendError(res, 404, 'File not found or invalid path');
+        return;
+      }
+      openTargetFn(resolved.imagePath, { folder: false });
+      sendJson(res, 200, { opened: resolved.imagePath, relativeImagePath: resolved.relativeImagePath });
+    } catch (error) {
+      sendError(res, error.statusCode || 400, error.message);
+    }
   }
 
-  if (req.method === 'GET' && url.pathname === '/api/native-preview/frame') {
-    handleNativePreviewFrame(url, res);
-    return;
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/native-preview') {
-    handleNativePreview(url, req, res);
-    return;
-  }
-
-  if (req.method === 'GET' && url.pathname.startsWith('/captures/')) {
-    const filePath = safeJoin(store.outputDir, url.pathname.replace(/^\/captures\//, ''));
-    if (!filePath) {
-      sendError(res, 400, 'Invalid path');
+  async function handleNativeCapture(req, res) {
+    if (!requireLocalMutation(req, res)) return;
+    if (!isAvfoundationSupported()) {
+      rejectUnsupportedAvfoundation(res);
       return;
     }
-    serveFile(res, filePath);
-    return;
+    try {
+      const body = await readJsonObjectBody(req, 1024 * 1024);
+      const deviceIndex = Number(body.deviceIndex);
+      const result = await captureAvfoundationFrame({
+        store: appStore,
+        deviceIndex,
+        deviceLabel: body.deviceLabel || `AVFoundation Camera ${deviceIndex}`,
+        subject: body.subject,
+        difficulty: body.difficulty,
+        notes: body.notes,
+      });
+      sendJson(res, 201, {
+        imagePath: result.relativeImagePath,
+        metaPath: result.relativeMetaPath,
+        imageUrl: `/captures/${result.relativeImagePath}`,
+        meta: result.meta,
+      });
+    } catch (error) {
+      sendError(res, error.statusCode || 400, error.stderr || error.message);
+    }
   }
 
-  if (req.method === 'GET') {
-    const requestPath = url.pathname === '/' ? '/index.html' : url.pathname;
-    const filePath = safeJoin(publicDir, requestPath);
-    if (!filePath) {
-      sendError(res, 400, 'Invalid path');
+  async function handleStartNativePreview(req, res) {
+    if (!requireLocalMutation(req, res)) return;
+    if (!isAvfoundationSupported()) {
+      rejectUnsupportedAvfoundation(res);
       return;
     }
-    serveFile(res, filePath);
-    return;
+    try {
+      const body = await readJsonObjectBody(req, 1024 * 1024);
+      const deviceIndex = Number(body.deviceIndex);
+      const session = previewManager.startSession({
+        deviceIndex,
+        deviceLabel: body.deviceLabel || `AVFoundation Camera ${deviceIndex}`,
+      });
+      sendJson(res, 201, {
+        sessionId: session.id,
+        deviceIndex: session.deviceIndex,
+        deviceLabel: session.deviceLabel,
+        fps: session.fps,
+        streamUrl: `/api/native-preview/stream?sessionId=${encodeURIComponent(session.id)}`,
+        frameUrl: `/api/native-preview/frame?sessionId=${encodeURIComponent(session.id)}`,
+      });
+    } catch (error) {
+      sendError(res, error.statusCode || 400, error.message);
+    }
   }
 
-  sendError(res, 405, 'Method not allowed');
-});
+  async function handleStopNativePreview(req, res) {
+    if (!requireLocalMutation(req, res)) return;
+    try {
+      const body = await readJsonObjectBody(req, 1024 * 1024);
+      const stopped = body.sessionId ? previewManager.stopSession(body.sessionId) : false;
+      sendJson(res, 200, { stopped });
+    } catch (error) {
+      sendError(res, error.statusCode || 400, error.message);
+    }
+  }
 
-server.on('close', () => {
-  nativePreviewManager.stopAll('server-close');
-});
+  function handleNativePreviewStream(url, req, res) {
+    const sessionId = url.searchParams.get('sessionId');
+    const session = previewManager.getSession(sessionId);
+    if (!session || session.closed) {
+      sendError(res, 404, 'Native preview session not found');
+      return;
+    }
+    previewManager.attachStream(sessionId, req, res);
+  }
+
+  function handleNativePreviewFrame(url, res) {
+    const sessionId = url.searchParams.get('sessionId');
+    const session = previewManager.touchSession(sessionId);
+    if (!session) {
+      sendError(res, 404, 'Native preview session not found');
+      return;
+    }
+    if (!session.latestFrame) {
+      sendError(res, 425, session.stderr || 'Native preview frame is not ready');
+      return;
+    }
+
+    res.writeHead(200, {
+      'content-type': 'image/jpeg',
+      'content-length': session.latestFrame.length,
+      'cache-control': 'no-store, no-cache, must-revalidate',
+    });
+    res.end(session.latestFrame);
+  }
+
+  function handleNativePreview(url, req, res) {
+    if (!isAvfoundationSupported()) {
+      rejectUnsupportedAvfoundation(res);
+      return;
+    }
+    const deviceIndex = Number(url.searchParams.get('deviceIndex'));
+    if (!Number.isInteger(deviceIndex) || deviceIndex < 0) {
+      sendError(res, 400, 'deviceIndex must be a non-negative integer');
+      return;
+    }
+    const deviceLabel = url.searchParams.get('deviceLabel') || undefined;
+    const session = previewManager.startSession({ deviceIndex, deviceLabel });
+    previewManager.attachStream(session.id, req, res, { stopOnDisconnect: true });
+  }
+
+  function requestHandler(req, res) {
+    const hostInfo = parseHostHeader(req.headers && req.headers.host);
+    if (!hostInfo) {
+      sendError(res, 403, 'Loopback Host required.');
+      return;
+    }
+    const rawPathname = String(req.url || '/').split('?')[0];
+    let url;
+    try {
+      url = new URL(req.url, `http://${hostInfo.host}`);
+    } catch {
+      sendError(res, 400, 'Invalid request URL.');
+      return;
+    }
+    const fetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+    if ((url.pathname.startsWith('/api/') || rawPathname.startsWith('/captures/')) &&
+        fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+      sendError(res, 403, 'Cross-site local API requests are forbidden.');
+      return;
+    }
+
+    if (req.method === 'GET' && rawPathname.startsWith('/captures/')) {
+      const requestedRel = rawPathname.replace(/^\/captures\//, '');
+      const candidate = appStore.resolveCapture(requestedRel, { mustExist: false });
+      if (!candidate) {
+        sendError(res, 400, 'Invalid path');
+        return;
+      }
+      const resolved = appStore.resolveCapture(requestedRel, { mustExist: true });
+      if (!resolved) {
+        sendError(res, 404, 'Not found');
+        return;
+      }
+      serveFile(res, resolved.imagePath, { noStore: true });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/settings') {
+      handleGetSettings(res);
+      return;
+    }
+
+    if ((req.method === 'PUT' || req.method === 'POST') && url.pathname === '/api/settings') {
+      handleUpdateSettings(req, res);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/settings/pick-folder') {
+      handlePickFolder(req, res);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/captures') {
+      handleCapture(req, res);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/captures') {
+      handleListCaptures(url, res);
+      return;
+    }
+
+    if (req.method === 'DELETE' && url.pathname === '/api/captures') {
+      handleDeleteCapture(req, res);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/open-scans') {
+      handleOpenScans(req, res);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/open-file') {
+      handleOpenFile(req, res);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/system-cameras') {
+      handleSystemCameras(res);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/native-captures') {
+      handleNativeCapture(req, res);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/native-preview/start') {
+      handleStartNativePreview(req, res);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/native-preview/stop') {
+      handleStopNativePreview(req, res);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/native-preview/stream') {
+      handleNativePreviewStream(url, req, res);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/native-preview/frame') {
+      handleNativePreviewFrame(url, res);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/native-preview') {
+      handleNativePreview(url, req, res);
+      return;
+    }
+
+    if (req.method === 'GET') {
+      const requestPath = url.pathname === '/' ? '/index.html' : url.pathname;
+      const filePath = safeJoin(publicDir, requestPath);
+      if (!filePath) {
+        sendError(res, 400, 'Invalid path');
+        return;
+      }
+      const realPublic = realpathSafe(publicDir);
+      const lstat = lstatSafe(filePath);
+      if (!realPublic || !lstat || lstat.isSymbolicLink() || !lstat.isFile()) {
+        sendError(res, 404, 'Not found');
+        return;
+      }
+      const realFile = realpathSafe(filePath);
+      if (!realFile || !isInsideRoot(realPublic, realFile)) {
+        sendError(res, 400, 'Invalid path');
+        return;
+      }
+      serveFile(res, realFile);
+      return;
+    }
+
+    sendError(res, 405, 'Method not allowed');
+  }
+
+  const httpServer = http.createServer(requestHandler);
+  httpServer.on('close', () => {
+    previewManager.stopAll('server-close');
+  });
+
+  return {
+    server: httpServer,
+    requestHandler,
+    store: appStore,
+    settingsManager,
+    nativePreviewManager: previewManager,
+    resolveCapturePath,
+  };
+}
+
+const defaultApp = createDeskLensApp();
+const nativePreviewManager = defaultApp.nativePreviewManager;
+const server = defaultApp.server;
+const store = defaultApp.store;
+const settingsManager = defaultApp.settingsManager;
+const resolveCapturePath = defaultApp.resolveCapturePath;
 
 if (require.main === module) {
   const handleProcessShutdown = () => {
@@ -1070,6 +1336,9 @@ module.exports = {
   extractJpegFrames,
   formatMjpegPart,
   createNativePreviewManager,
+  createDeskLensApp,
+  isNativeFolderPickerSupported,
+  validateLocalMutationRequest,
   nativePreviewManager,
   server,
   decodeDataUrl,
@@ -1077,5 +1346,6 @@ module.exports = {
   parseFfprobeDimensions,
   safeJoin,
   resolveCapturePath,
+  settingsManager,
   store,
 };

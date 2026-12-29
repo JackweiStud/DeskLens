@@ -1717,35 +1717,52 @@
         root.RecentHandler.addRecentCapture(data, frame.imageData);
       }
 
-      if (root.AnnotationHandler) {
+      if (frame.isCropped && root.AnnotationHandler) {
         root.AnnotationHandler.clearCropSelection();
       }
 
-      UI.setStatus(UI.t('status.saved', { path: data.imagePath }), 'ok');
-
-      if (frame.isCropped) {
-        try {
-          await root.DeskLensClipboard.copyImageSource(frame.imageData);
-          UI.showToast(UI.t('toast.copiedSaved'), 'success');
-        } catch (_) {
-          UI.showToast(UI.t('toast.copiedSavedFallback'), 'error', {
-            actionLabel: UI.t('toast.retryCopy'),
-            onAction: async () => {
-              try {
-                await root.DeskLensClipboard.copyImageSource(frame.imageData);
-                UI.showToast(UI.t('toast.copiedImage'), 'success');
-              } catch (__) {
-                UI.showToast(UI.t('toast.copyImageFallback'), 'error');
-              }
-            },
-          });
-        }
-      } else {
-        UI.showToast(UI.t('toast.captureSaved'), 'success');
+      let copied = false;
+      let copyError = null;
+      try {
+        await root.DeskLensClipboard.copyImageSource(frame.imageData);
+        copied = true;
+      } catch (err) {
+        copyError = err;
       }
+
+      if (copied) {
+        UI.setStatus(UI.t('status.savedAndCopied', { path: data.imagePath }), 'ok');
+        UI.showToast(UI.t('toast.copiedSaved'), 'success');
+      } else {
+        UI.setStatus(UI.t('status.savedCopyFailed', { path: data.imagePath }), 'warn');
+        UI.showToast(UI.t('toast.copiedSavedFallback'), 'error', {
+          actionLabel: UI.t('toast.retryCopy'),
+          onAction: async () => {
+            try {
+              await root.DeskLensClipboard.copyImageSource(frame.imageData);
+              UI.showToast(UI.t('toast.copiedImage'), 'success');
+            } catch (__) {
+              UI.showToast(UI.t('toast.copyImageFallback'), 'error');
+            }
+          },
+        });
+      }
+
+      return {
+        saved: true,
+        copied,
+        imagePath: data.imagePath,
+        isCropped: frame.isCropped,
+        copyError,
+      };
     } catch (err) {
       UI.setStatus(UI.t('status.captureFailed', { message: err.message }), 'error');
       UI.showToast(UI.t('status.captureFailed', { message: err.message }), 'error');
+      return {
+        saved: false,
+        copied: false,
+        error: err,
+      };
     } finally {
       syncCameraUiChrome();
     }
