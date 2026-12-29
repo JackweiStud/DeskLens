@@ -313,10 +313,14 @@
   }
 
   function clearAll() {
+    if (!state.shapes.length && !state.activeShape) return;
+    if (state.shapes.length) {
+      state.undoHistory.push([...state.shapes]);
+      if (state.undoHistory.length > 20) state.undoHistory.shift();
+    }
     state.shapes = [];
-    state.undoHistory = [];
     state.activeShape = null;
-    clearCropSelection();
+    render();
     UI.log(UI.t('log.cleared'));
   }
 

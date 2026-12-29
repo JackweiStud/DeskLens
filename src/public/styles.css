@@ -87,9 +87,9 @@ textarea:focus-visible,
 .top-bar {
   height: var(--topbar-h);
   flex: 0 0 var(--topbar-h);
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr) auto minmax(max-content, 1fr);
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
   padding: 0 14px;
   background: var(--bg-chrome);
@@ -97,7 +97,7 @@ textarea:focus-visible,
   z-index: 40;
 }
 
-.top-bar-left,
+.top-bar-center,
 .top-bar-right {
   display: flex;
   align-items: center;
@@ -105,7 +105,10 @@ textarea:focus-visible,
   min-width: 0;
 }
 
+.top-bar-center { justify-content: center; }
+.top-bar-right { justify-self: end; }
 .brand-lockup {
+  justify-self: start;
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -475,6 +478,11 @@ textarea:focus-visible,
 .tool-icon-btn:hover:not(:disabled),
 .icon-ctrl-btn:hover:not(:disabled) {
   background: rgba(15, 23, 42, 0.07);
+}
+
+.clear-annotations-btn:hover:not(:disabled) {
+  color: #b91c1c;
+  background: rgba(185, 28, 28, 0.08);
 }
 
 .tool-icon-btn:disabled,
@@ -1627,31 +1635,31 @@ body.fullscreen-work-mode .quality-popover {
 }
 
 /* Narrow Window Responsive Rules (900px split-screen & 899/900/901px boundary) */
-@media (max-width: 900px) {
+@media (max-width: 1040px) {
   .top-bar {
     padding: 0 10px;
     gap: 6px;
-  }
-
-  .brand-name {
-    display: none;
   }
 
   .device-pill-label {
     max-width: 105px;
   }
 
+  .top-bar-center .btn-label,
   .top-bar-right .btn-label {
     display: none;
   }
 
-  .top-bar-right .neutral-btn,
-  .top-bar-right .primary-action-btn,
+  .top-bar-center .neutral-btn,
+  .top-bar-center .primary-action-btn,
   .top-bar-right .ghost-btn {
     padding: 0 9px;
     min-width: 36px;
   }
 
+}
+
+@media (max-width: 900px) {
   .bottom-bar {
     padding: 0 10px;
     gap: 6px;
@@ -1669,10 +1677,27 @@ body.fullscreen-work-mode .quality-popover {
 }
 
 @media (max-width: 640px) {
+  .brand-name { display: none; }
+  .top-bar-center { gap: 4px; }
+  .device-control-group { gap: 4px; }
+  .power-btn span { display: none; }
+  .device-pill-label { max-width: 80px; }
   .recent-thumb-card:nth-child(n + 2) {
     display: none;
   }
   .bottom-bar-right {
     gap: 2px;
   }
+}
+
+@media (max-width: 480px) {
+  .top-bar {
+    height: auto;
+    flex: 0 0 auto;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    padding: 6px 10px;
+  }
+  .top-bar-center { grid-column: 1 / -1; grid-row: 2; flex-wrap: wrap; }
+  .top-bar-right { grid-column: 2; grid-row: 1; }
 }
