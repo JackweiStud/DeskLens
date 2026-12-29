@@ -1,107 +1,268 @@
-// annotation-handler.js - 管理画布标注、画笔颜色、撤销、擦除与区域截图功能
+// annotation-handler.js - Unified-geometry annotations, 3-color actual-use MRU, crop, text & hand pan
 (function exposeAnnotationHandler(root) {
-  // 标注状态管理
+  const PRESET_SWATCHES = [
+    '#111111', '#6B7280', '#D1D5DB', '#FFFFFF',
+    '#E11D48', '#F97316', '#EAB308', '#15803D',
+    '#0066FF', '#0EA5E9', '#8B5CF6', '#EC4899',
+    '#92400E', '#D97706', '#14B8A6', '#6366F1',
+  ];
+
   const state = {
-    currentTool: 'rect',     // rect, circle, pen, eraser, crop, text
-    currentColor: '#ff1f1f',  // 默认红笔
+    currentTool: 'pen',       // 'pen' | 'rect' | 'circle' | 'eraser' | 'text' | 'crop' | 'pan' | null
+    currentColor: '#111111',  // Initial black
+    mruColors: root.DeskLensUiLogic
+      ? root.DeskLensUiLogic.DEFAULT_MRU_COLORS.slice()
+      : ['#111111', '#E11D48', '#15803D'],
     currentFont: "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
-    currentFontSize: 24,     // 文字字号（像素，相对于显示区域高度，提交时归一化）
-    shapes: [],              // 存储所有已画好的标注图形
-    undoHistory: [],         // 撤销快照栈，每步保存 shapes 的浅拷贝，最多 10 步
-    activeShape: null,       // 正在画的图形 (指针未抬起)
-    cropBox: null,           // 裁剪截图区域（归一化坐标：{start: {x,y}, end: {x,y}}）
-    eraserWidth: 0.03,       // 橡皮擦宽度（归一化百分比）
-    dragHandle: null,        // 当前正在拖拽的控制点或移动标志
-    dragStartPoint: null,    // 拖拽起始点归一化坐标
-    dragStartBox: null,      // 拖拽起始时裁剪框的归一化范围
-    isDrawingCrop: false     // 是否正在从头开始拖拽绘制一个新的截图框
+    currentFontSize: 24,
+    shapes: [],               // All shapes stored in normalized source coordinates [0, 1]
+    undoHistory: [],
+    activeShape: null,
+    cropBox: null,            // { start: {x, y}, end: {x, y} } in normalized source coords [0, 1]
+    eraserWidth: 0.03,
+    dragHandle: null,
+    dragStartPoint: null,
+    dragStartBox: null,
+    isDrawingCrop: false,
+    isPanning: false,
+    panLastClient: null,
   };
 
-  // Layout 归一化坐标 → 视觉归一化坐标（CSS rotate 正向变换）
-  // cropBox 等所有内部坐标存在 layout 坐标系（参考点 = 未旋转 canvas 的左上角）；
-  // 要在视觉上定位悬浮 UI（如 crop toolbar）时必须做这个正向旋转再 × 视觉宽高。
-  function layoutToVisualNorm(lx, ly, rotDeg) {
-    if (rotDeg === 90)  return { x: 1 - ly, y: lx };
-    if (rotDeg === 180) return { x: 1 - lx, y: 1 - ly };
-    if (rotDeg === 270) return { x: ly, y: 1 - lx };
-    return { x: lx, y: ly };
+  function getTransform() {
+    if (root.CameraHandler && typeof root.CameraHandler.getViewTransform === 'function') {
+      return root.CameraHandler.getViewTransform();
+    }
+    const canvas = UI.elements.annotationCanvas;
+    const vw = canvas ? Math.max(1, canvas.clientWidth || canvas.offsetWidth || 1) : 1;
+    const vh = canvas ? Math.max(1, canvas.clientHeight || canvas.offsetHeight || 1) : 1;
+    return root.DeskLensGeometry.computeTransform({
+      sourceWidth: vw,
+      sourceHeight: vh,
+      viewportWidth: vw,
+      viewportHeight: vh,
+      fitMode: 'contain',
+    });
   }
 
-  // 显示截图悬浮操作栏
-  function showCropToolbar() {
-    if (!state.cropBox || !UI.elements.cropActionToolbar) return;
+  function getViewportPoint(event) {
     const canvas = UI.elements.annotationCanvas;
-    const wrap = UI.elements.previewWrap;
-    if (!wrap) return;
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: event.clientX - rect.left,
+      y: event.clientY - rect.top,
+    };
+  }
 
-    // toolbar 是 preview-wrap 的子元素 (position: absolute)，定位必须相对 preview-wrap。
-    // canvas CSS rotate 后视觉包围盒会溢出 preview-wrap，两者左上角不再重合——必须
-    // 走"视口绝对坐标 → 相对 preview-wrap 偏移"才能放对位置。
-    const canvasRect = canvas.getBoundingClientRect();  // 视觉包围盒（含旋转）
-    const wrapRect = wrap.getBoundingClientRect();      // preview-wrap 自己
-    const rot = (window.CameraHandler && window.CameraHandler.state.rotationDeg) || 0;
+  function getNormalizedPoint(event, { clampToSource = true } = {}) {
+    const vp = getViewportPoint(event);
+    const t = getTransform();
+    return root.DeskLensGeometry.viewportToSourceNorm(vp.x, vp.y, t, { clampToSource });
+  }
 
-    // cropBox 是 layout 归一化；toolbar 要在视觉布局上定位，4 顶点先正向旋转
-    const lx1 = Math.min(state.cropBox.start.x, state.cropBox.end.x);
-    const ly1 = Math.min(state.cropBox.start.y, state.cropBox.end.y);
-    const lx2 = Math.max(state.cropBox.start.x, state.cropBox.end.x);
-    const ly2 = Math.max(state.cropBox.start.y, state.cropBox.end.y);
+  // Render 3 actual-use MRU color dots and active ring state
+  function renderColorControls() {
+    const container = UI.elements.colorPicker;
+    if (!container) return;
 
-    const corners = [
-      layoutToVisualNorm(lx1, ly1, rot),
-      layoutToVisualNorm(lx2, ly1, rot),
-      layoutToVisualNorm(lx1, ly2, rot),
-      layoutToVisualNorm(lx2, ly2, rot),
-    ];
-    const vxs = corners.map(c => c.x);
-    const vys = corners.map(c => c.y);
+    const currentNorm = root.DeskLensUiLogic.normalizeHexColor(state.currentColor) || '#111111';
+    const existingDots = container.querySelectorAll('button[data-mru-slot]');
+    existingDots.forEach((el) => el.remove());
 
-    // 视觉归一化 → 视口绝对像素（基于 canvas 视觉包围盒）
-    const absX1 = canvasRect.left + Math.min(...vxs) * canvasRect.width;
-    const absY1 = canvasRect.top  + Math.min(...vys) * canvasRect.height;
-    const absX2 = canvasRect.left + Math.max(...vxs) * canvasRect.width;
-    const absY2 = canvasRect.top  + Math.max(...vys) * canvasRect.height;
+    const customBtn = UI.elements.customColorButton;
+    const inMru = state.mruColors.includes(currentNorm);
 
-    // 视口绝对 → 相对 preview-wrap（toolbar 的定位参考系）
-    const x1 = absX1 - wrapRect.left;
-    const y1 = absY1 - wrapRect.top;
-    const x2 = absX2 - wrapRect.left;
-    const y2 = absY2 - wrapRect.top;
+    state.mruColors.forEach((hex, index) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'color-dot';
+      btn.dataset.color = hex;
+      btn.dataset.mruSlot = String(index);
+      btn.style.setProperty('--color-value', hex);
+      btn.setAttribute('aria-label', `${UI.t('color.recentSlot')} ${hex}`);
+      btn.title = hex;
+      const isActive = hex === currentNorm;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
 
-    // 定位在截图框正下方，如果贴底，则显示在正上方
-    let top = y2 + 10;
-    const toolbarHeight = 45;
-    if (top + toolbarHeight > wrapRect.height) {
-      top = y1 - toolbarHeight - 10;
-      if (top < 0) top = 10;
+      if (customBtn && customBtn.parentNode === container) {
+        container.insertBefore(btn, customBtn);
+      } else {
+        container.appendChild(btn);
+      }
+    });
+
+    if (customBtn) {
+      customBtn.classList.toggle('active', !inMru);
+      customBtn.style.setProperty('--active-custom-color', currentNorm);
     }
 
-    // 水平居中（边界用 wrapRect.width，因为 toolbar 在 preview-wrap 内）
-    const width = x2 - x1;
-    const toolbarWidth = 180;
-    let left = x1 + width / 2 - toolbarWidth / 2;
-    if (left < 10) left = 10;
-    if (left + toolbarWidth > wrapRect.width) left = wrapRect.width - toolbarWidth - 10;
+    const customInput = document.getElementById('customColorInput');
+    if (customInput && customInput.value.toUpperCase() !== currentNorm) {
+      customInput.value = currentNorm.toLowerCase();
+    }
+    const hexInput = document.getElementById('customColorHexInput');
+    if (hexInput && document.activeElement !== hexInput) {
+      hexInput.value = currentNorm;
+    }
 
-    UI.elements.cropActionToolbar.style.left = `${left}px`;
-    UI.elements.cropActionToolbar.style.top = `${top}px`;
+    const swatches = document.querySelectorAll('#colorSwatchGrid button[data-swatch]');
+    swatches.forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.swatch.toUpperCase() === currentNorm);
+    });
+  }
+
+  function setCurrentColor(hex) {
+    const normalized = root.DeskLensUiLogic.normalizeHexColor(hex);
+    if (!normalized) return;
+    state.currentColor = normalized;
+    renderColorControls();
+    UI.log(UI.t('log.colorChanged', { color: normalized }));
+  }
+
+  // Called ONLY when a stroke/shape/text is actually committed
+  function recordUsedColor(hex) {
+    state.mruColors = root.DeskLensUiLogic.recordColorUsage(state.mruColors, hex, 3);
+    renderColorControls();
+  }
+
+  function renderColorSwatchGrid() {
+    const grid = document.getElementById('colorSwatchGrid');
+    if (!grid) return;
+    grid.innerHTML = '';
+    PRESET_SWATCHES.forEach((hex) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'swatch-item';
+      btn.dataset.swatch = hex;
+      btn.style.backgroundColor = hex;
+      if (hex === '#FFFFFF') btn.classList.add('swatch-light');
+      btn.title = hex;
+      btn.setAttribute('aria-label', hex);
+      btn.addEventListener('click', () => {
+        setCurrentColor(hex);
+      });
+      grid.appendChild(btn);
+    });
+    renderColorControls();
+  }
+
+  function syncToolButtons() {
+    const allToolBtns = document.querySelectorAll('[data-tool]');
+    allToolBtns.forEach((btn) => {
+      const active = state.currentTool !== null && btn.dataset.tool === state.currentTool;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+
+    const canvas = UI.elements.annotationCanvas;
+    if (canvas) {
+      canvas.dataset.activeTool = state.currentTool || '';
+      if (state.currentTool === 'pan') {
+        canvas.style.cursor = state.isPanning ? 'grabbing' : 'grab';
+      } else if (state.currentTool === 'text') {
+        canvas.style.cursor = 'text';
+      } else if (state.currentTool === 'crop') {
+        canvas.style.cursor = 'crosshair';
+      } else if (state.currentTool) {
+        canvas.style.cursor = 'crosshair';
+      } else {
+        canvas.style.cursor = 'default';
+      }
+    }
+
+    const textBar = document.getElementById('textOptionsBar');
+    if (textBar) {
+      textBar.hidden = state.currentTool !== 'text';
+    }
+  }
+
+  function selectTool(requestedTool, { toggle = true } = {}) {
+    const nextTool = root.DeskLensUiLogic.selectActiveTool(state.currentTool, requestedTool, { toggle });
+    state.currentTool = nextTool;
+
+    if (state.currentTool !== 'crop') {
+      clearCropSelection();
+    }
+    if (state.currentTool !== 'text') {
+      cancelTextEdit();
+    }
+
+    syncToolButtons();
+    UI.log(state.currentTool ? UI.t('log.toolChanged', { tool: state.currentTool }) : UI.t('log.toolCleared'));
+    return state.currentTool;
+  }
+
+  function showCropToolbar() {
+    if (!state.cropBox || !UI.elements.cropActionToolbar) return;
+    const wrap = UI.elements.stageViewport || UI.elements.previewWrap;
+    if (!wrap) return;
+
+    const t = getTransform();
+    const boxRect = root.DeskLensGeometry.sourceNormBoxToViewportRect(state.cropBox, t);
+
+    const toolbarWidth = UI.elements.cropActionToolbar.offsetWidth || 184;
+    const toolbarHeight = UI.elements.cropActionToolbar.offsetHeight || 40;
+    const vw = wrap.clientWidth || t.viewportWidth;
+    const vh = wrap.clientHeight || t.viewportHeight;
+
+    let top = boxRect.bottom + 10;
+    if (top + toolbarHeight > vh - 12) {
+      top = boxRect.top - toolbarHeight - 10;
+    }
+    top = Math.max(12, Math.min(vh - toolbarHeight - 12, top));
+
+    let left = boxRect.left + boxRect.width / 2 - toolbarWidth / 2;
+    left = Math.max(12, Math.min(vw - toolbarWidth - 12, left));
+
+    UI.elements.cropActionToolbar.style.left = `${Math.round(left)}px`;
+    UI.elements.cropActionToolbar.style.top = `${Math.round(top)}px`;
     UI.elements.cropActionToolbar.hidden = false;
   }
 
-  // 隐藏截图悬浮操作栏
   function hideCropToolbar() {
     if (UI.elements.cropActionToolbar) {
       UI.elements.cropActionToolbar.hidden = true;
     }
   }
 
-  // 取消文字编辑（不提交）
+  function clearCropSelection() {
+    state.cropBox = null;
+    state.isDrawingCrop = false;
+    state.dragHandle = null;
+    state.dragStartPoint = null;
+    state.dragStartBox = null;
+    hideCropToolbar();
+    render();
+  }
+
+  function isTextEditing() {
+    const container = document.getElementById('textEditorContainer');
+    return Boolean(container && !container.hidden);
+  }
+
+  function hasActiveCrop() {
+    return Boolean(state.cropBox || state.isDrawingCrop || state.dragHandle);
+  }
+
+  function isGestureActive() {
+    return Boolean(state.activeShape || state.isPanning || state.isDrawingCrop || state.dragHandle);
+  }
+
   function cancelTextEdit() {
     const container = document.getElementById('textEditorContainer');
     if (container) container.hidden = true;
   }
 
-  // 将文字编辑器内容提交为 text 图形
+  function cancelActiveGesture() {
+    state.activeShape = null;
+    state.isPanning = false;
+    state.panLastClient = null;
+    state.isDrawingCrop = false;
+    state.dragHandle = null;
+    syncToolButtons();
+    render();
+  }
+
   function commitText() {
     const container = document.getElementById('textEditorContainer');
     const input = document.getElementById('textEditorInput');
@@ -112,170 +273,147 @@
 
     const normX = parseFloat(container.dataset.normX);
     const normY = parseFloat(container.dataset.normY);
-    // 字号按显示区域高度归一化，保证缩放后视觉尺寸一致
-    const dispH = parseFloat(container.dataset.dispH) || 600;
-    const fontSizeNorm = state.currentFontSize / dispH;
+    const t = getTransform();
+    const fontSizeInSourcePx = state.currentFontSize / Math.max(0.01, t.scale);
+    const fontSizeNorm = fontSizeInSourcePx / Math.max(1, t.sourceHeight);
 
     state.undoHistory.push([...state.shapes]);
-    if (state.undoHistory.length > 10) state.undoHistory.shift();
+    if (state.undoHistory.length > 20) state.undoHistory.shift();
 
     state.shapes.push({
       type: 'text',
       text: input.value,
       color: state.currentColor,
       font: state.currentFont,
-      fontSizeNorm,   // 字号 ÷ 显示区高度，渲染时 × canvas.height
+      fontSizeNorm,
+      rotationDeg: t.rotationDeg,
       x: normX,
       y: normY,
     });
 
+    recordUsedColor(state.currentColor);
     cancelTextEdit();
     render();
-    UI.log(UI.t('log.textInserted', { text: `${input.value.substring(0, 20)}${input.value.length > 20 ? '…' : ''}` }));
+    UI.log(UI.t('log.textInserted', {
+      text: `${input.value.substring(0, 20)}${input.value.length > 20 ? '…' : ''}`,
+    }));
   }
 
-  // 初始化标注模块
+  function undo() {
+    if (state.undoHistory.length > 0) {
+      state.shapes = state.undoHistory.pop();
+      render();
+      UI.log(UI.t('log.undone', { count: state.undoHistory.length }));
+    } else if (state.cropBox) {
+      clearCropSelection();
+      UI.log(UI.t('log.cropCleared'));
+    } else {
+      UI.log(UI.t('log.nothingToUndo'));
+    }
+  }
+
+  function clearAll() {
+    state.shapes = [];
+    state.undoHistory = [];
+    state.activeShape = null;
+    clearCropSelection();
+    UI.log(UI.t('log.cleared'));
+  }
+
   function init() {
     const canvas = UI.elements.annotationCanvas;
     if (!canvas) return;
 
-    // 绑定工具栏切换事件（再次点击已激活工具则取消选中）
-    if (UI.elements.annotationToolbar) {
-      UI.elements.annotationToolbar.addEventListener('click', (e) => {
-        const btn = e.target.closest('button[data-tool]');
-        if (!btn) return;
+    // Bind all [data-tool] buttons in left toolbar & shared controls
+    document.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-tool]');
+      if (!btn) return;
+      const tool = btn.dataset.tool;
+      const isPrimarySelectCopy = btn.dataset.toolForce === 'true';
+      selectTool(tool, { toggle: !isPrimarySelectCopy });
+    });
 
-        const clickedTool = btn.dataset.tool;
-        // 再次点击同一工具 → 取消选中
-        if (clickedTool === state.currentTool) {
-          state.currentTool = null;
-          UI.elements.annotationToolbar.querySelectorAll('button[data-tool]').forEach(b => b.classList.remove('active'));
-          hideCropToolbar();
-          cancelTextEdit();
-          const textBar = document.getElementById('textOptionsBar');
-          if (textBar) textBar.hidden = true;
-          canvas.style.cursor = '';
-          UI.log(UI.t('log.toolCleared'));
-          return;
-        }
-
-        state.currentTool = clickedTool;
-
-        // 激活状态样式切换
-        UI.elements.annotationToolbar.querySelectorAll('button[data-tool]').forEach(b => {
-          b.classList.toggle('active', b === btn);
-        });
-
-        // 如果切换为非截图工具，清空截图框并隐藏操作栏
-        if (state.currentTool !== 'crop') {
-          hideCropToolbar();
-          if (state.cropBox) {
-            state.cropBox = null;
-            render();
-          }
-        }
-
-        // 文字工具：显示选项栏并改光标；切走时隐藏选项栏和编辑器
-        const textBar = document.getElementById('textOptionsBar');
-        if (state.currentTool === 'text') {
-          if (textBar) textBar.hidden = false;
-          canvas.style.cursor = 'text';
-        } else {
-          if (textBar) textBar.hidden = true;
-          cancelTextEdit();
-          canvas.style.cursor = '';
-        }
-
-        UI.log(UI.t('log.toolChanged', { tool: state.currentTool }));
-      });
-    }
-
-    // 绑定预设颜色圆点点击事件
+    // MRU color dots click
     if (UI.elements.colorPicker) {
       UI.elements.colorPicker.addEventListener('click', (e) => {
         const dot = e.target.closest('button[data-color]');
         if (!dot) return;
-
-        state.currentColor = dot.dataset.color;
-
-        // 同步自定义颜色 input 的值
-        const customInput = document.getElementById('customColorInput');
-        if (customInput) customInput.value = state.currentColor;
-
-        // 激活状态样式切换
-        UI.elements.colorPicker.querySelectorAll('.color-dot').forEach(d => {
-          d.classList.toggle('active', d === dot);
-        });
-
-        UI.log(UI.t('log.colorChanged', { color: state.currentColor }));
+        setCurrentColor(dot.dataset.color);
       });
     }
 
-    // 绑定自定义颜色选择器（<input type="color">）
+    // Custom color picker inputs (hue slider, native color input, hex input, eyedropper)
     const customColorInput = document.getElementById('customColorInput');
     if (customColorInput) {
       customColorInput.addEventListener('input', () => {
-        state.currentColor = customColorInput.value;
-        // 取消所有预设圆点的激活状态
-        if (UI.elements.colorPicker) {
-          UI.elements.colorPicker.querySelectorAll('button[data-color]').forEach(d => {
-            d.classList.remove('active');
-          });
-        }
-        UI.log(UI.t('log.customColor', { color: state.currentColor }));
+        setCurrentColor(customColorInput.value);
       });
     }
 
-    // 撤销上一步（从 history 栈弹出上一个快照）
+    const hueSlider = document.getElementById('colorHueSlider');
+    if (hueSlider) {
+      hueSlider.addEventListener('input', () => {
+        const hue = Number(hueSlider.value) || 0;
+        const hex = hslToHex(hue, 92, 48);
+        setCurrentColor(hex);
+      });
+    }
+
+    const hexInput = document.getElementById('customColorHexInput');
+    if (hexInput) {
+      hexInput.addEventListener('input', () => {
+        const norm = root.DeskLensUiLogic.normalizeHexColor(hexInput.value);
+        if (norm) setCurrentColor(norm);
+      });
+      hexInput.addEventListener('blur', () => {
+        hexInput.value = state.currentColor;
+      });
+    }
+
+    const eyeDropperBtn = document.getElementById('colorEyedropperBtn');
+    if (eyeDropperBtn) {
+      if (typeof root.EyeDropper === 'function') {
+        eyeDropperBtn.addEventListener('click', async () => {
+          try {
+            const dropper = new root.EyeDropper();
+            const result = await dropper.open();
+            if (result && result.sRGBHex) setCurrentColor(result.sRGBHex);
+          } catch (_) {
+            // User cancelled eyedropper
+          }
+        });
+      } else {
+        eyeDropperBtn.addEventListener('click', () => {
+          if (customColorInput) customColorInput.click();
+        });
+      }
+    }
+
+    renderColorSwatchGrid();
+
     if (UI.elements.undoButton) {
-      UI.elements.undoButton.addEventListener('click', () => {
-        if (state.undoHistory.length > 0) {
-          state.shapes = state.undoHistory.pop();
-          render();
-          UI.log(UI.t('log.undone', { count: state.undoHistory.length }));
-        } else if (state.cropBox) {
-          state.cropBox = null;
-          hideCropToolbar();
-          render();
-          UI.log(UI.t('log.cropCleared'));
-        } else {
-          UI.log(UI.t('log.nothingToUndo'));
-        }
-      });
+      UI.elements.undoButton.addEventListener('click', undo);
     }
 
-    // 清空全部（同时清除历史）
     if (UI.elements.clearAnnotationsButton) {
-      UI.elements.clearAnnotationsButton.addEventListener('click', () => {
-        state.shapes = [];
-        state.undoHistory = [];
-        state.activeShape = null;
-        state.cropBox = null;
-        hideCropToolbar();
-        render();
-        UI.log(UI.t('log.cleared'));
-      });
+      UI.elements.clearAnnotationsButton.addEventListener('click', clearAll);
     }
 
-    // 绑定截图悬浮操作栏按钮
     if (UI.elements.cropConfirmButton) {
       UI.elements.cropConfirmButton.addEventListener('click', () => {
         hideCropToolbar();
-        if (window.CameraHandler) {
-          window.CameraHandler.capture();
+        if (root.CameraHandler) {
+          root.CameraHandler.capture();
         }
       });
     }
     if (UI.elements.cropCancelButton) {
       UI.elements.cropCancelButton.addEventListener('click', () => {
-        hideCropToolbar();
-        state.cropBox = null;
-        render();
+        clearCropSelection();
         UI.log(UI.t('log.cropCancelled'));
       });
     }
 
-    // 文字工具：字体/字号选择器
     const textFontSelect = document.getElementById('textFontSelect');
     if (textFontSelect) {
       textFontSelect.addEventListener('change', () => {
@@ -285,17 +423,15 @@
     const textSizeSelect = document.getElementById('textSizeSelect');
     if (textSizeSelect) {
       textSizeSelect.addEventListener('change', () => {
-        state.currentFontSize = parseInt(textSizeSelect.value, 10);
+        state.currentFontSize = parseInt(textSizeSelect.value, 10) || 24;
       });
     }
 
-    // 文字编辑器确认/取消按钮
     const textConfirmBtn = document.getElementById('textConfirmBtn');
     if (textConfirmBtn) textConfirmBtn.addEventListener('click', commitText);
     const textCancelBtn = document.getElementById('textCancelBtn');
     if (textCancelBtn) textCancelBtn.addEventListener('click', cancelTextEdit);
 
-    // 文字输入框：Enter 确认，Shift+Enter 换行，Escape 取消；自动撑高
     const textEditorInput = document.getElementById('textEditorInput');
     if (textEditorInput) {
       textEditorInput.addEventListener('keydown', (e) => {
@@ -304,170 +440,126 @@
           commitText();
         } else if (e.key === 'Escape') {
           e.preventDefault();
+          e.stopPropagation();
           cancelTextEdit();
         }
       });
       textEditorInput.addEventListener('input', () => {
-        // 自动撑高 textarea
         textEditorInput.style.height = 'auto';
-        textEditorInput.style.height = textEditorInput.scrollHeight + 'px';
+        textEditorInput.style.height = `${textEditorInput.scrollHeight}px`;
       });
     }
 
-    // 画布指针事件绑定
     canvas.addEventListener('pointerdown', handlePointerDown);
     canvas.addEventListener('pointermove', handlePointerMove);
     canvas.addEventListener('pointerup', handlePointerUp);
     canvas.addEventListener('pointercancel', handlePointerCancel);
 
-    // 窗口缩放自适应
     window.addEventListener('resize', resizeCanvas);
+    syncToolButtons();
     resizeCanvas();
   }
 
-  // 重置画布分辨率
+  function hslToHex(h, s, l) {
+    const sat = s / 100;
+    const lig = l / 100;
+    const k = (n) => (n + h / 30) % 12;
+    const a = sat * Math.min(lig, 1 - lig);
+    const f = (n) => {
+      const color = lig - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+      return Math.round(255 * color).toString(16).padStart(2, '0');
+    };
+    return `#${f(0)}${f(8)}${f(4)}`.toUpperCase();
+  }
+
   function resizeCanvas() {
     const canvas = UI.elements.annotationCanvas;
     if (!canvas) return;
     const ratio = window.devicePixelRatio || 1;
-
-    // 必须用 offsetWidth/offsetHeight（layout 尺寸），不能用 getBoundingClientRect()
-    // CSS rotate 后 getBoundingClientRect 的 width/height 会被交换，导致 pixel buffer
-    // 宽高与 CSS 盒子不一致，所有标注坐标全部偏移
-    const width = Math.max(1, Math.round(canvas.offsetWidth * ratio));
-    const height = Math.max(1, Math.round(canvas.offsetHeight * ratio));
+    const width = Math.max(1, Math.round(canvas.clientWidth * ratio));
+    const height = Math.max(1, Math.round(canvas.clientHeight * ratio));
 
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
       canvas.height = height;
     }
-    render();
 
-    // 如果 crop toolbar 正在显示（cropBox 还没确认/取消），跟着旋转 / 窗口缩放重新定位
-    if (state.cropBox && UI.elements.cropActionToolbar && !UI.elements.cropActionToolbar.hidden) {
-      showCropToolbar();
-    }
-  }
-
-  // 坐标归一化转换
-  // 关键：getBoundingClientRect 在 CSS rotate 后返回的是"视觉包围盒"，宽高会被交换；
-  // 必须先把视觉坐标逆旋转回 layout 坐标系（参考点 = 未旋转 canvas 的左上角），
-  // 再用 offsetWidth/offsetHeight（layout 尺寸）做归一化，否则非正方形画布旋转后
-  // 归一化会因为视觉宽高比变化而畸变。
-  function getNormalizedPoint(event) {
-    const canvas = UI.elements.annotationCanvas;
-    const rect = canvas.getBoundingClientRect();
-    const rot = (window.CameraHandler && window.CameraHandler.state.rotationDeg) || 0;
-
-    // 视觉坐标（相对视觉包围盒左上角）
-    const visX = event.clientX - rect.left;
-    const visY = event.clientY - rect.top;
-
-    // layout 尺寸（不受 CSS transform 影响，等于未旋转 canvas 的真实宽高）
-    const lw = canvas.offsetWidth;
-    const lh = canvas.offsetHeight;
-
-    // 视觉宽高（旋转 90/270 时与 layout 宽高互换）
-    const vw = rect.width;
-    const vh = rect.height;
-
-    // 把视觉坐标逆旋转回 layout 坐标
-    let layoutX, layoutY;
-    if (rot === 90) {
-      // 视觉 (visX, visY) 对应 layout (visY, vw - visX)，且 vw = lh
-      layoutX = visY;
-      layoutY = vw - visX;
-    } else if (rot === 180) {
-      layoutX = vw - visX;
-      layoutY = vh - visY;
-    } else if (rot === 270) {
-      // 视觉 (visX, visY) 对应 layout (vh - visY, visX)，且 vh = lw
-      layoutX = vh - visY;
-      layoutY = visX;
+    if (root.CameraHandler && typeof root.CameraHandler.applyViewTransform === 'function') {
+      root.CameraHandler.applyViewTransform();
     } else {
-      layoutX = visX;
-      layoutY = visY;
+      render();
     }
-
-    return { x: layoutX / lw, y: layoutY / lh };
   }
 
-  // 指针按下开始绘制
   function handlePointerDown(e) {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
     const canvas = UI.elements.annotationCanvas;
-    canvas.setPointerCapture(e.pointerId);
-
-    // 无工具选中时不响应画布操作
     if (!state.currentTool) return;
 
-    const pt = getNormalizedPoint(e);
+    if (typeof canvas.setPointerCapture === 'function') {
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    }
 
-    // 文字工具：在点击位置弹出内联编辑器
+    if (state.currentTool === 'pan') {
+      state.isPanning = true;
+      state.panLastClient = { x: e.clientX, y: e.clientY };
+      syncToolButtons();
+      return;
+    }
+
+    const pt = getNormalizedPoint(e, { clampToSource: true });
+    const vp = getViewportPoint(e);
+
     if (state.currentTool === 'text') {
-      const rect = canvas.getBoundingClientRect();
-      const dispX = pt.x * rect.width;
-      const dispY = pt.y * rect.height;
-
+      const wrap = UI.elements.stageViewport || UI.elements.previewWrap;
+      const vw = wrap ? wrap.clientWidth : canvas.clientWidth;
+      const vh = wrap ? wrap.clientHeight : canvas.clientHeight;
       const container = document.getElementById('textEditorContainer');
       const input = document.getElementById('textEditorInput');
       if (!container || !input) return;
 
-      container.dataset.normX = pt.x;
-      container.dataset.normY = pt.y;
-      container.dataset.dispH = rect.height;
+      container.dataset.normX = String(pt.x);
+      container.dataset.normY = String(pt.y);
 
-      // 防止编辑器超出右边界
-      const estimatedW = Math.min(240, rect.width - dispX - 10);
-      container.style.left = `${dispX}px`;
-      container.style.top = `${dispY}px`;
-      container.style.maxWidth = `${Math.max(120, estimatedW)}px`;
+      const estimatedW = Math.min(240, Math.max(120, vw - vp.x - 16));
+      const left = Math.max(10, Math.min(vw - estimatedW - 10, vp.x));
+      const top = Math.max(10, Math.min(vh - 80, vp.y));
+      container.style.left = `${Math.round(left)}px`;
+      container.style.top = `${Math.round(top)}px`;
+      container.style.maxWidth = `${estimatedW}px`;
 
       input.value = '';
       input.style.height = 'auto';
       input.style.color = state.currentColor;
       input.style.fontFamily = state.currentFont;
-      input.style.fontSize = state.currentFontSize + 'px';
-      input.style.minWidth = Math.min(120, Math.max(80, estimatedW)) + 'px';
+      input.style.fontSize = `${state.currentFontSize}px`;
+      input.style.minWidth = `${Math.min(140, estimatedW)}px`;
 
       container.hidden = false;
-      // 延迟 focus 以避免 pointerdown 立刻触发 blur
-      setTimeout(() => input.focus(), 30);
+      setTimeout(() => input.focus(), 20);
       return;
     }
 
     if (state.currentTool === 'crop') {
       if (state.cropBox) {
-        // 把手检测用 layout 坐标系：pt 是 layout 归一化；offsetWidth/Height 是 layout 尺寸
-        // 不能用 getBoundingClientRect().width/height（旋转后是视觉宽高，跟 pt 坐标系不一致 → 把手位置算飞）
-        const layoutW = canvas.offsetWidth;
-        const layoutH = canvas.offsetHeight;
-        const clickX = pt.x * layoutW;
-        const clickY = pt.y * layoutH;
-
-        const x1 = Math.min(state.cropBox.start.x, state.cropBox.end.x) * layoutW;
-        const y1 = Math.min(state.cropBox.start.y, state.cropBox.end.y) * layoutH;
-        const x2 = Math.max(state.cropBox.start.x, state.cropBox.end.x) * layoutW;
-        const y2 = Math.max(state.cropBox.start.y, state.cropBox.end.y) * layoutH;
-        const xc = (x1 + x2) / 2;
-        const yc = (y1 + y2) / 2;
-
+        const t = getTransform();
+        const boxRect = root.DeskLensGeometry.sourceNormBoxToViewportRect(state.cropBox, t);
+        const xc = boxRect.left + boxRect.width / 2;
+        const yc = boxRect.top + boxRect.height / 2;
         const handles = {
-          TL: { x: x1, y: y1 },
-          TC: { x: xc, y: y1 },
-          TR: { x: x2, y: y1 },
-          ML: { x: x1, y: yc },
-          MR: { x: x2, y: yc },
-          BL: { x: x1, y: y2 },
-          BC: { x: xc, y: y2 },
-          BR: { x: x2, y: y2 }
+          TL: { x: boxRect.left, y: boxRect.top },
+          TC: { x: xc, y: boxRect.top },
+          TR: { x: boxRect.right, y: boxRect.top },
+          ML: { x: boxRect.left, y: yc },
+          MR: { x: boxRect.right, y: yc },
+          BL: { x: boxRect.left, y: boxRect.bottom },
+          BC: { x: xc, y: boxRect.bottom },
+          BR: { x: boxRect.right, y: boxRect.bottom },
         };
 
-        // 检测是否点中了 8 个控制点之一（判定阈值 12 像素）
         let hitHandle = null;
-        const threshold = 12;
         for (const [name, pos] of Object.entries(handles)) {
-          const dist = Math.hypot(clickX - pos.x, clickY - pos.y);
-          if (dist <= threshold) {
+          if (Math.hypot(vp.x - pos.x, vp.y - pos.y) <= 13) {
             hitHandle = name;
             break;
           }
@@ -475,132 +567,107 @@
 
         if (hitHandle) {
           state.dragHandle = hitHandle;
-          state.dragStartPoint = pt;
-          state.dragStartBox = {
-            x1: Math.min(state.cropBox.start.x, state.cropBox.end.x),
-            y1: Math.min(state.cropBox.start.y, state.cropBox.end.y),
-            x2: Math.max(state.cropBox.start.x, state.cropBox.end.x),
-            y2: Math.max(state.cropBox.start.y, state.cropBox.end.y)
-          };
+          state.dragStartPoint = vp;
+          state.dragStartBox = { ...boxRect };
           hideCropToolbar();
           return;
         }
 
-        // 检测是否点中了截图框内部以进行整体拖拽移动
-        const nX1 = Math.min(state.cropBox.start.x, state.cropBox.end.x);
-        const nY1 = Math.min(state.cropBox.start.y, state.cropBox.end.y);
-        const nX2 = Math.max(state.cropBox.start.x, state.cropBox.end.x);
-        const nY2 = Math.max(state.cropBox.start.y, state.cropBox.end.y);
-        
-        if (pt.x >= nX1 && pt.x <= nX2 && pt.y >= nY1 && pt.y <= nY2) {
+        if (vp.x >= boxRect.left && vp.x <= boxRect.right && vp.y >= boxRect.top && vp.y <= boxRect.bottom) {
           state.dragHandle = 'MOVE';
-          state.dragStartPoint = pt;
-          state.dragStartBox = { x1: nX1, y1: nY1, x2: nX2, y2: nY2 };
+          state.dragStartPoint = vp;
+          state.dragStartBox = { ...boxRect };
           hideCropToolbar();
           return;
         }
       }
 
-      // 如果点在其他位置，则开始绘制一个新的截图框
       hideCropToolbar();
       state.isDrawingCrop = true;
       state.cropBox = { start: pt, end: pt };
-    } else if (state.currentTool === 'eraser') {
-      state.activeShape = {
-        type: 'eraser',
-        points: [pt]
-      };
+      render();
+      return;
+    }
+
+    if (state.currentTool === 'eraser') {
+      state.activeShape = { type: 'eraser', points: [pt] };
     } else if (state.currentTool === 'pen') {
-      state.activeShape = {
-        type: 'pen',
-        color: state.currentColor,
-        points: [pt]
-      };
+      state.activeShape = { type: 'pen', color: state.currentColor, points: [pt] };
     } else {
-      // 矩形 / 圆形
-      state.activeShape = {
-        type: state.currentTool,
-        color: state.currentColor,
-        start: pt,
-        end: pt
-      };
+      state.activeShape = { type: state.currentTool, color: state.currentColor, start: pt, end: pt };
     }
     render();
   }
 
-  // 指针移动中
   function handlePointerMove(e) {
+    if (state.isPanning && state.panLastClient) {
+      const dx = e.clientX - state.panLastClient.x;
+      const dy = e.clientY - state.panLastClient.y;
+      state.panLastClient = { x: e.clientX, y: e.clientY };
+      if (root.CameraHandler) {
+        root.CameraHandler.panBy(dx, dy);
+      }
+      return;
+    }
+
     if (state.currentTool === 'crop') {
-      if (state.dragHandle) {
-        const pt = getNormalizedPoint(e);
-        const dx = pt.x - state.dragStartPoint.x;
-        const dy = pt.y - state.dragStartPoint.y;
-        
-        const { x1, y1, x2, y2 } = state.dragStartBox;
-        let newX1 = x1;
-        let newY1 = y1;
-        let newX2 = x2;
-        let newY2 = y2;
-        
-        const minSize = 0.01; // 最小尺寸限制
-        
+      if (state.dragHandle && state.dragStartBox) {
+        const vp = getViewportPoint(e);
+        const dx = vp.x - state.dragStartPoint.x;
+        const dy = vp.y - state.dragStartPoint.y;
+        const t = getTransform();
+        const minPx = 12;
+
+        let left = state.dragStartBox.left;
+        let top = state.dragStartBox.top;
+        let right = state.dragStartBox.right;
+        let bottom = state.dragStartBox.bottom;
+
         if (state.dragHandle === 'TL') {
-          newX1 = Math.min(x2 - minSize, x1 + dx);
-          newY1 = Math.min(y2 - minSize, y1 + dy);
+          left = Math.min(right - minPx, left + dx);
+          top = Math.min(bottom - minPx, top + dy);
         } else if (state.dragHandle === 'TC') {
-          newY1 = Math.min(y2 - minSize, y1 + dy);
+          top = Math.min(bottom - minPx, top + dy);
         } else if (state.dragHandle === 'TR') {
-          newX2 = Math.max(x1 + minSize, x2 + dx);
-          newY1 = Math.min(y2 - minSize, y1 + dy);
+          right = Math.max(left + minPx, right + dx);
+          top = Math.min(bottom - minPx, top + dy);
         } else if (state.dragHandle === 'ML') {
-          newX1 = Math.min(x2 - minSize, x1 + dx);
+          left = Math.min(right - minPx, left + dx);
         } else if (state.dragHandle === 'MR') {
-          newX2 = Math.max(x1 + minSize, x2 + dx);
+          right = Math.max(left + minPx, right + dx);
         } else if (state.dragHandle === 'BL') {
-          newX1 = Math.min(x2 - minSize, x1 + dx);
-          newY2 = Math.max(y1 + minSize, y2 + dy);
+          left = Math.min(right - minPx, left + dx);
+          bottom = Math.max(top + minPx, bottom + dy);
         } else if (state.dragHandle === 'BC') {
-          newY2 = Math.max(y1 + minSize, y2 + dy);
+          bottom = Math.max(top + minPx, bottom + dy);
         } else if (state.dragHandle === 'BR') {
-          newX2 = Math.max(x1 + minSize, x2 + dx);
-          newY2 = Math.max(y1 + minSize, y2 + dy);
+          right = Math.max(left + minPx, right + dx);
+          bottom = Math.max(top + minPx, bottom + dy);
         } else if (state.dragHandle === 'MOVE') {
-          const w = x2 - x1;
-          const h = y2 - y1;
-          newX1 = x1 + dx;
-          newY1 = y1 + dy;
-          
-          // 整体平移边界约束
-          if (newX1 < 0) newX1 = 0;
-          if (newY1 < 0) newY1 = 0;
-          if (newX1 + w > 1) newX1 = 1 - w;
-          if (newY1 + h > 1) newY1 = 1 - h;
-          
-          newX2 = newX1 + w;
-          newY2 = newY1 + h;
+          const w = right - left;
+          const h = bottom - top;
+          left = root.DeskLensGeometry.clamp(left + dx, 0, Math.max(0, t.viewportWidth - w));
+          top = root.DeskLensGeometry.clamp(top + dy, 0, Math.max(0, t.viewportHeight - h));
+          right = left + w;
+          bottom = top + h;
         }
-        
-        // 确保数值在合法归一化区间内 [0, 1]
-        newX1 = Math.max(0, Math.min(1, newX1));
-        newY1 = Math.max(0, Math.min(1, newY1));
-        newX2 = Math.max(0, Math.min(1, newX2));
-        newY2 = Math.max(0, Math.min(1, newY2));
-        
+
+        const p1 = root.DeskLensGeometry.viewportToSourceNorm(left, top, t, { clampToSource: true });
+        const p2 = root.DeskLensGeometry.viewportToSourceNorm(right, bottom, t, { clampToSource: true });
         state.cropBox = {
-          start: { x: newX1, y: newY1 },
-          end: { x: newX2, y: newY2 }
+          start: { x: Math.min(p1.x, p2.x), y: Math.min(p1.y, p2.y) },
+          end: { x: Math.max(p1.x, p2.x), y: Math.max(p1.y, p2.y) },
         };
         render();
       } else if (state.isDrawingCrop && state.cropBox) {
-        state.cropBox.end = getNormalizedPoint(e);
+        state.cropBox.end = getNormalizedPoint(e, { clampToSource: true });
         render();
       }
       return;
     }
 
     if (!state.activeShape) return;
-    const pt = getNormalizedPoint(e);
-
+    const pt = getNormalizedPoint(e, { clampToSource: true });
     if (state.activeShape.type === 'pen' || state.activeShape.type === 'eraser') {
       state.activeShape.points.push(pt);
     } else {
@@ -609,12 +676,18 @@
     render();
   }
 
-  // 指针抬起完成
   function handlePointerUp(e) {
     const canvas = UI.elements.annotationCanvas;
-    try {
-      canvas.releasePointerCapture(e.pointerId);
-    } catch (err) {}
+    if (typeof canvas.releasePointerCapture === 'function') {
+      try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+    }
+
+    if (state.isPanning) {
+      state.isPanning = false;
+      state.panLastClient = null;
+      syncToolButtons();
+      return;
+    }
 
     if (state.currentTool === 'crop') {
       if (state.dragHandle) {
@@ -624,20 +697,17 @@
         showCropToolbar();
         return;
       }
-      
+
       if (state.isDrawingCrop) {
         state.isDrawingCrop = false;
-        // 截图区域结束
         if (state.cropBox) {
-          // 防止点按产生极小区域，做极小范围过滤
           const dx = Math.abs(state.cropBox.end.x - state.cropBox.start.x);
           const dy = Math.abs(state.cropBox.end.y - state.cropBox.start.y);
-          if (dx < 0.01 || dy < 0.01) {
+          if (dx < 0.008 || dy < 0.008) {
             state.cropBox = null;
             UI.log(UI.t('log.cropTooSmall'));
             hideCropToolbar();
           } else {
-            // 选区有效，渲染截图框并显示悬浮操作栏
             render();
             showCropToolbar();
           }
@@ -648,33 +718,30 @@
     }
 
     if (!state.activeShape) return;
-    // 完成一笔前先保存快照到历史栈，最多保留 10 步
     state.undoHistory.push([...state.shapes]);
-    if (state.undoHistory.length > 10) state.undoHistory.shift();
+    if (state.undoHistory.length > 20) state.undoHistory.shift();
     state.shapes.push(state.activeShape);
+    if (state.activeShape.color) {
+      recordUsedColor(state.activeShape.color);
+    }
     state.activeShape = null;
     render();
   }
 
-  // 取消操作
   function handlePointerCancel() {
-    state.activeShape = null;
-    state.isDrawingCrop = false;
-    render();
+    cancelActiveGesture();
   }
 
-  // 画具体形状
-  function drawShape(ctx, shape, w, h) {
+  // Draw shape in source pixel space (w = sourceWidth, h = sourceHeight)
+  function drawShapeInSourceSpace(ctx, shape, w, h) {
     ctx.save();
-    
-    // 如果是橡皮擦，采用 destination-out 清理
+
     if (shape.type === 'eraser') {
       ctx.strokeStyle = 'rgba(0,0,0,1)';
       ctx.lineWidth = Math.max(12, Math.round(w * state.eraserWidth));
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       ctx.globalCompositeOperation = 'destination-out';
-      
       if (shape.points.length > 1) {
         ctx.beginPath();
         ctx.moveTo(shape.points[0].x * w, shape.points[0].y * h);
@@ -687,29 +754,31 @@
       return;
     }
 
-    // 文字图形：直接 fillText，不走 stroke 流程
     if (shape.type === 'text') {
       const px = Math.max(12, Math.round(shape.fontSizeNorm * h));
-      ctx.font = `bold ${px}px ${shape.font}`;
-      ctx.fillStyle = shape.color || '#ff1f1f';
-      ctx.textBaseline = 'top';
-      // 轻描边增加可读性（任何背景都清晰）
-      ctx.shadowColor = 'rgba(0,0,0,0.7)';
-      ctx.shadowBlur = 4;
-      ctx.shadowOffsetX = 1;
-      ctx.shadowOffsetY = 1;
       const tx = shape.x * w;
       const ty = shape.y * h;
+      ctx.translate(tx, ty);
+      if (shape.rotationDeg) {
+        ctx.rotate((-shape.rotationDeg * Math.PI) / 180);
+      }
+      ctx.font = `bold ${px}px ${shape.font}`;
+      ctx.fillStyle = shape.color || '#111111';
+      ctx.textBaseline = 'top';
+      ctx.shadowColor = 'rgba(0,0,0,0.55)';
+      ctx.shadowBlur = 3;
+      ctx.shadowOffsetX = 1;
+      ctx.shadowOffsetY = 1;
       const lineH = px * 1.3;
       shape.text.split('\n').forEach((line, i) => {
-        ctx.fillText(line, tx, ty + i * lineH);
+        ctx.fillText(line, 0, i * lineH);
       });
       ctx.restore();
       return;
     }
 
-    ctx.strokeStyle = shape.color || '#ff1f1f';
-    ctx.lineWidth = Math.max(3, Math.round(w * 0.0035));
+    ctx.strokeStyle = shape.color || '#111111';
+    ctx.lineWidth = Math.max(3, Math.round(Math.max(w, h) * 0.0035));
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
@@ -718,7 +787,6 @@
       const y1 = shape.start.y * h;
       const x2 = shape.end.x * w;
       const y2 = shape.end.y * h;
-      
       const left = Math.min(x1, x2);
       const top = Math.min(y1, y2);
       const width = Math.abs(x2 - x1);
@@ -728,128 +796,143 @@
         ctx.strokeRect(left, top, width, height);
       } else {
         ctx.beginPath();
-        ctx.ellipse(
-          left + width / 2,
-          top + height / 2,
-          width / 2,
-          height / 2,
-          0, 0, Math.PI * 2
-        );
+        ctx.ellipse(left + width / 2, top + height / 2, width / 2, height / 2, 0, 0, Math.PI * 2);
         ctx.stroke();
       }
-    } else if (shape.type === 'pen' && shape.points.length > 1) {
-      ctx.beginPath();
-      ctx.moveTo(shape.points[0].x * w, shape.points[0].y * h);
-      for (const pt of shape.points.slice(1)) {
-        ctx.lineTo(pt.x * w, pt.y * h);
+    } else if (shape.type === 'pen') {
+      if (shape.points.length === 1) {
+        ctx.fillStyle = shape.color || '#111111';
+        ctx.beginPath();
+        ctx.arc(shape.points[0].x * w, shape.points[0].y * h, ctx.lineWidth / 2, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (shape.points.length > 1) {
+        ctx.beginPath();
+        ctx.moveTo(shape.points[0].x * w, shape.points[0].y * h);
+        for (const pt of shape.points.slice(1)) {
+          ctx.lineTo(pt.x * w, pt.y * h);
+        }
+        ctx.stroke();
       }
-      ctx.stroke();
     }
-    
+
     ctx.restore();
   }
 
-  // 渲染函数
   function render() {
     const canvas = UI.elements.annotationCanvas;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     const w = canvas.width;
     const h = canvas.height;
+    const dpr = window.devicePixelRatio || 1;
+    const t = getTransform();
 
-    // 清屏
     ctx.clearRect(0, 0, w, h);
 
-    // 绘制所有固定形状
+    // 1. Draw annotations via exact source -> viewport transform
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.translate(t.centerX, t.centerY);
+    ctx.scale(t.scale, t.scale);
+    ctx.rotate((t.rotationDeg * Math.PI) / 180);
+    ctx.translate(-t.sourceWidth / 2, -t.sourceHeight / 2);
+
     for (const shape of state.shapes) {
-      drawShape(ctx, shape, w, h);
+      drawShapeInSourceSpace(ctx, shape, t.sourceWidth, t.sourceHeight);
     }
-
-    // 绘制当前正在画的临时图形
     if (state.activeShape) {
-      drawShape(ctx, state.activeShape, w, h);
+      drawShapeInSourceSpace(ctx, state.activeShape, t.sourceWidth, t.sourceHeight);
     }
+    ctx.restore();
 
-    // 绘制截图裁剪选区
+    // 2. Draw crop overlay & handles in viewport pixel coordinates (always crisp regardless of zoom/rotation)
     if (state.cropBox) {
-      ctx.save();
-      ctx.strokeStyle = '#3b82f6';
-      ctx.lineWidth = 2;
-      ctx.setLineDash([6, 4]);
-      
-      const x1 = state.cropBox.start.x * w;
-      const y1 = state.cropBox.start.y * h;
-      const x2 = state.cropBox.end.x * w;
-      const y2 = state.cropBox.end.y * h;
-      
-      const left = Math.min(x1, x2);
-      const top = Math.min(y1, y2);
-      const width = Math.abs(x2 - x1);
-      const height = Math.abs(y2 - y1);
+      const boxRect = root.DeskLensGeometry.sourceNormBoxToViewportRect(state.cropBox, t);
+      const left = boxRect.left * dpr;
+      const top = boxRect.top * dpr;
+      const bw = boxRect.width * dpr;
+      const bh = boxRect.height * dpr;
 
-      ctx.strokeRect(left, top, width, height);
-      
-      // 遮罩效果
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
-      // 绘制上下左右四个遮罩矩形
-      ctx.fillRect(0, 0, w, top); // 上
-      ctx.fillRect(0, top + height, w, h - (top + height)); // 下
-      ctx.fillRect(0, top, left, height); // 左
-      ctx.fillRect(left + width, top, w - (left + width), height); // 右
-      
-      
-      // 绘制 8 个控制把手
-      const handleRadius = 6;
-      ctx.fillStyle = '#ffffff';
-      ctx.strokeStyle = '#3b82f6';
-      ctx.lineWidth = 2;
-      ctx.setLineDash([]); // 把手使用实线绘制
-      
-      const xc = left + width / 2;
-      const yc = top + height / 2;
-      
+      ctx.save();
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
+      ctx.fillRect(0, 0, w, top);
+      ctx.fillRect(0, top + bh, w, h - (top + bh));
+      ctx.fillRect(0, top, left, bh);
+      ctx.fillRect(left + bw, top, w - (left + bw), bh);
+
+      ctx.strokeStyle = '#1A6BFF';
+      ctx.lineWidth = 2 * dpr;
+      ctx.setLineDash([6 * dpr, 4 * dpr]);
+      ctx.strokeRect(left, top, bw, bh);
+
+      const handleRadius = 5.5 * dpr;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.strokeStyle = '#1A6BFF';
+      ctx.lineWidth = 2 * dpr;
+      ctx.setLineDash([]);
+
+      const xc = left + bw / 2;
+      const yc = top + bh / 2;
       const handlePoints = [
-        { x: left, y: top },          // TL
-        { x: xc, y: top },            // TC
-        { x: left + width, y: top },    // TR
-        { x: left, y: yc },           // ML
-        { x: left + width, y: yc },    // MR
-        { x: left, y: top + height },   // BL
-        { x: xc, y: top + height },      // BC
-        { x: left + width, y: top + height } // BR
+        { x: left, y: top },
+        { x: xc, y: top },
+        { x: left + bw, y: top },
+        { x: left, y: yc },
+        { x: left + bw, y: yc },
+        { x: left, y: top + bh },
+        { x: xc, y: top + bh },
+        { x: left + bw, y: top + bh },
       ];
-      
+
       for (const pt of handlePoints) {
         ctx.beginPath();
         ctx.arc(pt.x, pt.y, handleRadius, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
       }
-
       ctx.restore();
     }
   }
 
-  // 在保存图片时将所有标注单独绘制到一个离屏画布上以防止 destination-out 擦除底图
-  function drawOnCapture(targetCtx, w, h) {
-    const offscreen = document.createElement('canvas');
-    offscreen.width = w;
-    offscreen.height = h;
-    const offCtx = offscreen.getContext('2d');
+  // Composite annotations onto an export canvas covering sourceRect { sx, sy, sWidth, sHeight }
+  function drawOnCapture(targetCtx, opts) {
+    if (state.shapes.length === 0) return;
 
-    // 把当前已有的形状画在离屏画布上
-    for (const shape of state.shapes) {
-      drawShape(offCtx, shape, w, h);
+    // Support both new unified opts object and legacy (targetCtx, w, h) signature
+    let sw;
+    let sh;
+    let sx = 0;
+    let sy = 0;
+    let sWidth;
+    let sHeight;
+
+    if (typeof opts === 'object' && opts !== null) {
+      sw = opts.sourceWidth;
+      sh = opts.sourceHeight;
+      sx = opts.sourceRect ? opts.sourceRect.sx : 0;
+      sy = opts.sourceRect ? opts.sourceRect.sy : 0;
+      sWidth = opts.sourceRect ? opts.sourceRect.sWidth : sw;
+      sHeight = opts.sourceRect ? opts.sourceRect.sHeight : sh;
+    } else {
+      sw = arguments[1];
+      sh = arguments[2];
+      sWidth = sw;
+      sHeight = sh;
     }
 
-    // 把这个透明离屏画布绘制到目标 JPG 画布上
-    targetCtx.drawImage(offscreen, 0, 0);
-  }
+    const offscreen = document.createElement('canvas');
+    offscreen.width = sWidth;
+    offscreen.height = sHeight;
+    const offCtx = offscreen.getContext('2d');
 
-  // 暴露 API
-  function selectTool(tool) {
-    const btn = UI.elements.annotationToolbar && UI.elements.annotationToolbar.querySelector(`button[data-tool="${tool}"]`);
-    if (btn) btn.click();
+    offCtx.save();
+    offCtx.translate(-sx, -sy);
+    for (const shape of state.shapes) {
+      drawShapeInSourceSpace(offCtx, shape, sw, sh);
+    }
+    offCtx.restore();
+
+    targetCtx.drawImage(offscreen, 0, 0);
   }
 
   root.AnnotationHandler = {
@@ -858,7 +941,18 @@
     render,
     resizeCanvas,
     drawOnCapture,
+    showCropToolbar,
     hideCropToolbar,
-    selectTool
+    clearCropSelection,
+    selectTool,
+    setCurrentColor,
+    recordUsedColor,
+    undo,
+    clearAll,
+    isTextEditing,
+    hasActiveCrop,
+    isGestureActive,
+    cancelTextEdit,
+    cancelActiveGesture,
   };
 })(window);

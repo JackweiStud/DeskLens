@@ -1,170 +1,494 @@
-// camera-handler.js - 统一管理标准 WebRTC 摄像头流与 native (ffmpeg/AVFoundation) 预览通道
+// camera-handler.js - Unified WebRTC & native (ffmpeg/AVFoundation) camera controller with DeskLensGeometry
 (function exposeCameraHandler(root) {
-  // 相机核心状态
+  const DEFAULT_SOURCE_WIDTH = 1600;
+  const DEFAULT_SOURCE_HEIGHT = 1200;
+  const ZOOM_STEP = 0.25;
+
   const state = {
     stream: null,
     activeTrack: null,
-    currentDeviceType: null,      // 'webrtc' 或 'native'
-    currentDeviceId: '',          // WebRTC deviceId 或 native deviceIndex
-    currentDeviceLabel: '',       // 摄像头设备名称
-    nativeSessionId: '',          // native 预览会话 UUID
+    currentDeviceType: null,      // 'webrtc' | 'native' | 'synthetic' | null
+    currentDeviceId: '',
+    currentDeviceLabel: '',
+    connectionStatus: 'idle',     // 'idle' | 'connecting' | 'live' | 'disconnected' | 'error'
+    firstFrameReady: false,
+
+    nativeSessionId: '',
+    nativeGeneration: 0,
     nativeFrameLoading: false,
     nativeRefreshTimer: null,
     nativeObjectUrl: '',
-    
-    rotationDeg: 0,             // 画面旋转角度: 0 / 90 / 180 / 270
-    // 缓存最新帧质量评估数据
-    lastQuality: { exposure: 'unknown', brightness: 0 }
+
+    syntheticSource: null,        // Optional synthetic canvas/img for automated fixture tests
+
+    // Source pixel dimensions
+    sourceWidth: 0,
+    sourceHeight: 0,
+
+    // Unified view transform state (independent from quality settings)
+    fitMode: 'contain',           // 'contain' (normal) | 'cover' (fullscreen & clean/presentation)
+    rotationDeg: 0,               // 0 | 90 | 180 | 270
+    zoom: 1,                      // 1..4
+    panX: 0,                      // viewport CSS px
+    panY: 0,                      // viewport CSS px
+
+    // Quality capability split
+    activeHardwareNumericKeys: [],
+    activeHardwareEnumKeys: [],
+    activeSoftwareQualityKeys: ['brightness', 'contrast', 'saturation'],
+    hardwareInitialValues: {},
+
+    // Cached device scan summary
+    lastScan: {
+      browserDevices: [],
+      systemDevices: [],
+      hasIphone: false,
+    },
+
+    // Latest exposure metrics
+    lastQuality: { exposure: 'unknown', brightness: 0 },
   };
 
-  // 设备检测及列表填充
-  // detectDevices 选项：
-  //   silent=true 不打"正在检测"日志（用于后台静默重扫）
-  // 返回：{ deviceValues: string[], hasIphoneInSystem: boolean, hasIphoneInBrowser: boolean }
-  // 用于上层做"3 秒后自动重扫 + 新设备 toast"
+  let softwareAdjustments = CaptureEffects.normalizeSoftwareAdjustments();
+
+  const numericControls = [
+    { key: 'zoom', labelKey: 'hw.zoom' },
+    { key: 'brightness', labelKey: 'hw.brightness' },
+    { key: 'contrast', labelKey: 'hw.contrast' },
+    { key: 'saturation', labelKey: 'hw.saturation' },
+    { key: 'sharpness', labelKey: 'hw.sharpness' },
+    { key: 'exposureCompensation', labelKey: 'hw.exposureCompensation' },
+    { key: 'focusDistance', labelKey: 'hw.focusDistance' },
+    { key: 'colorTemperature', labelKey: 'hw.colorTemperature' },
+  ];
+
+  const enumControls = [
+    { key: 'focusMode', labelKey: 'hw.focusMode' },
+    { key: 'exposureMode', labelKey: 'hw.exposureMode' },
+    { key: 'whiteBalanceMode', labelKey: 'hw.whiteBalanceMode' },
+  ];
+
+  function notifyStateChange() {
+    if (typeof root.dispatchEvent === 'function') {
+      root.dispatchEvent(new CustomEvent('desklens:camera-state', { detail: { state } }));
+    }
+    syncCameraUiChrome();
+  }
+
+  function setConnectionStatus(status, { firstFrameReady } = {}) {
+    state.connectionStatus = status;
+    if (typeof firstFrameReady === 'boolean') {
+      state.firstFrameReady = firstFrameReady;
+    } else if (status !== 'live') {
+      state.firstFrameReady = false;
+    }
+    notifyStateChange();
+  }
+
+  function syncCameraUiChrome() {
+    const isActive = state.connectionStatus === 'connecting' || state.connectionStatus === 'live';
+    const isLive = state.connectionStatus === 'live' && state.firstFrameReady;
+
+    if (UI.elements.startCameraButton) {
+      UI.elements.startCameraButton.disabled = isActive;
+      UI.elements.startCameraButton.hidden = isActive;
+    }
+    if (UI.elements.stopCameraButton) {
+      UI.elements.stopCameraButton.disabled = !isActive;
+      UI.elements.stopCameraButton.hidden = !isActive;
+    }
+
+    // Capture buttons (normal + fullscreen)
+    const canCapture = isLive;
+    if (UI.elements.captureButton) UI.elements.captureButton.disabled = !canCapture;
+    if (UI.elements.fsCaptureButton) UI.elements.fsCaptureButton.disabled = !canCapture;
+
+    // Device trigger label & status pill
+    if (UI.elements.deviceTriggerLabel) {
+      const selectedOpt = UI.elements.deviceSelect && UI.elements.deviceSelect.selectedOptions[0];
+      const label = state.currentDeviceLabel
+        || (selectedOpt && (selectedOpt.dataset.label || selectedOpt.textContent))
+        || UI.t('device.none');
+      UI.elements.deviceTriggerLabel.textContent = label;
+    }
+
+    if (UI.elements.deviceStatusPill) {
+      const pill = UI.elements.deviceStatusPill;
+      pill.dataset.status = isLive ? 'live' : state.connectionStatus;
+      const textEl = pill.querySelector('.status-pill-text');
+      if (textEl) {
+        if (isLive) textEl.textContent = UI.t('device.status.live');
+        else if (state.connectionStatus === 'connecting') textEl.textContent = UI.t('device.status.connecting');
+        else if (state.connectionStatus === 'disconnected') textEl.textContent = UI.t('device.status.disconnected');
+        else if (state.connectionStatus === 'error') textEl.textContent = UI.t('device.status.error');
+        else textEl.textContent = UI.t('device.status.idle');
+      }
+    }
+
+    if (UI.elements.previewWrap) {
+      UI.elements.previewWrap.classList.toggle('camera-live', isLive);
+    }
+    if (UI.elements.standbyOverlay) {
+      UI.elements.standbyOverlay.hidden = isLive || state.connectionStatus === 'connecting';
+    }
+
+    syncDevicePopoverList();
+  }
+
+  function syncDevicePopoverList() {
+    const list = UI.elements.devicePopoverList;
+    const select = UI.elements.deviceSelect;
+    if (!list || !select) return;
+
+    list.innerHTML = '';
+    const options = Array.from(select.options);
+    if (options.length === 0 || (options.length === 1 && !options[0].value)) {
+      const empty = document.createElement('div');
+      empty.className = 'popover-empty';
+      empty.textContent = UI.t('device.none');
+      list.appendChild(empty);
+      return;
+    }
+
+    options.forEach((opt) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'device-option-item';
+      const isSelected = opt.value === select.value;
+      btn.classList.toggle('selected', isSelected);
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', String(isSelected));
+      btn.dataset.value = opt.value;
+
+      const typeBadge = opt.dataset.type === 'native'
+        ? UI.t('device.type.native')
+        : UI.t('device.type.webrtc');
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'device-option-name';
+      nameSpan.textContent = opt.dataset.label || opt.textContent;
+
+      const metaSpan = document.createElement('span');
+      metaSpan.className = 'device-option-badge';
+      metaSpan.textContent = typeBadge;
+
+      btn.appendChild(nameSpan);
+      btn.appendChild(metaSpan);
+
+      btn.addEventListener('click', () => {
+        if (select.value !== opt.value) {
+          select.value = opt.value;
+          select.dispatchEvent(new Event('change'));
+        } else {
+          syncCameraUiChrome();
+        }
+        if (typeof root.DeskLensApp?.closePopovers === 'function') {
+          root.DeskLensApp.closePopovers();
+        }
+      });
+
+      list.appendChild(btn);
+    });
+  }
+
+  function getViewportSize() {
+    const stage = UI.elements.stageViewport || UI.elements.previewWrap;
+    if (!stage) return { width: 1, height: 1 };
+    return {
+      width: Math.max(1, stage.clientWidth || stage.offsetWidth || 1),
+      height: Math.max(1, stage.clientHeight || stage.offsetHeight || 1),
+    };
+  }
+
+  function getActiveSourceInfo() {
+    if (state.currentDeviceType === 'synthetic' && state.syntheticSource) {
+      const el = state.syntheticSource;
+      const w = el.naturalWidth || el.videoWidth || el.width || state.sourceWidth || 0;
+      const h = el.naturalHeight || el.videoHeight || el.height || state.sourceHeight || 0;
+      return { element: el, width: w, height: h };
+    }
+    if (state.currentDeviceType === 'webrtc' && UI.elements.preview) {
+      const el = UI.elements.preview;
+      const w = el.videoWidth || state.sourceWidth || 0;
+      const h = el.videoHeight || state.sourceHeight || 0;
+      return { element: el, width: w, height: h };
+    }
+    if (state.currentDeviceType === 'native' && UI.elements.nativePreview) {
+      const el = UI.elements.nativePreview;
+      const w = el.naturalWidth || state.sourceWidth || 0;
+      const h = el.naturalHeight || state.sourceHeight || 0;
+      return { element: el, width: w, height: h };
+    }
+    return { element: null, width: state.sourceWidth || 0, height: state.sourceHeight || 0 };
+  }
+
+  function getViewTransform() {
+    const vp = getViewportSize();
+    const src = getActiveSourceInfo();
+    const sw = src.width > 0 ? src.width : DEFAULT_SOURCE_WIDTH;
+    const sh = src.height > 0 ? src.height : DEFAULT_SOURCE_HEIGHT;
+
+    const transform = root.DeskLensGeometry.computeTransform({
+      sourceWidth: sw,
+      sourceHeight: sh,
+      viewportWidth: vp.width,
+      viewportHeight: vp.height,
+      fitMode: state.fitMode,
+      rotationDeg: state.rotationDeg,
+      zoom: state.zoom,
+      panX: state.panX,
+      panY: state.panY,
+    });
+
+    state.panX = transform.panX;
+    state.panY = transform.panY;
+    return transform;
+  }
+
+  function getEffectiveSoftwareFilterString() {
+    const effective = {
+      brightness: state.activeSoftwareQualityKeys.includes('brightness') ? softwareAdjustments.brightness : 100,
+      contrast: state.activeSoftwareQualityKeys.includes('contrast') ? softwareAdjustments.contrast : 100,
+      saturation: state.activeSoftwareQualityKeys.includes('saturation') ? softwareAdjustments.saturation : 100,
+    };
+    return CaptureEffects.cssFilterForAdjustments(effective);
+  }
+
+  function applyViewTransform() {
+    const transform = getViewTransform();
+    const css = root.DeskLensGeometry.computeMediaCss(transform);
+    const filterStr = getEffectiveSoftwareFilterString();
+
+    const targets = [UI.elements.preview, UI.elements.nativePreview];
+    if (state.syntheticSource && state.syntheticSource.style) {
+      targets.push(state.syntheticSource);
+    }
+
+    for (const el of targets) {
+      if (!el || !el.style) continue;
+      el.style.width = css.width;
+      el.style.height = css.height;
+      el.style.left = css.left;
+      el.style.top = css.top;
+      el.style.transformOrigin = css.transformOrigin;
+      el.style.transform = css.transform;
+      el.style.filter = filterStr;
+    }
+
+    // Annotation canvas stays untransformed over the entire viewport and renders using DeskLensGeometry
+    if (UI.elements.annotationCanvas) {
+      UI.elements.annotationCanvas.style.transform = '';
+    }
+
+    if (root.AnnotationHandler) {
+      root.AnnotationHandler.render();
+      if (root.AnnotationHandler.state.cropBox && UI.elements.cropActionToolbar && !UI.elements.cropActionToolbar.hidden) {
+        root.AnnotationHandler.showCropToolbar();
+      }
+    }
+
+    return transform;
+  }
+
+  function setFitMode(mode) {
+    state.fitMode = mode === 'cover' ? 'cover' : 'contain';
+    applyViewTransform();
+  }
+
+  function setZoom(nextZoom) {
+    state.zoom = root.DeskLensGeometry.normalizeZoom(nextZoom);
+    applyViewTransform();
+    UI.log(UI.t('log.zoomChanged', { zoom: state.zoom.toFixed(2) }));
+  }
+
+  function zoomIn() {
+    setZoom(state.zoom + ZOOM_STEP);
+  }
+
+  function zoomOut() {
+    setZoom(state.zoom - ZOOM_STEP);
+  }
+
+  function panBy(dx, dy) {
+    state.panX += dx;
+    state.panY += dy;
+    applyViewTransform();
+  }
+
+  function rotate90() {
+    state.rotationDeg = root.DeskLensGeometry.normalizeRotation(state.rotationDeg + 90);
+    applyViewTransform();
+    UI.log(UI.t('log.rotated', { deg: state.rotationDeg }));
+  }
+
+  // Resets ONLY view transform (zoom, pan, rotation); preserves annotations and quality adjustments
+  function resetView() {
+    state.zoom = 1;
+    state.panX = 0;
+    state.panY = 0;
+    state.rotationDeg = 0;
+    applyViewTransform();
+    UI.log(UI.t('log.viewReset'));
+  }
+
+  function resetRotation() {
+    resetView();
+  }
+
+  // Resets ONLY the quality adjustment layer; preserves view transform and annotations
+  async function resetQuality() {
+    softwareAdjustments = CaptureEffects.normalizeSoftwareAdjustments();
+
+    if (state.currentDeviceType === 'webrtc' && state.activeTrack) {
+      const entries = Object.entries(state.hardwareInitialValues);
+      for (const [key, val] of entries) {
+        await applyHardwareAdjustment(key, val);
+      }
+      renderAdjustmentPanels(state.activeTrack, { preserveInitials: true });
+    } else if (state.currentDeviceType) {
+      renderAdjustmentPanels(null, { preserveInitials: true });
+    } else {
+      applyViewTransform();
+    }
+
+    UI.log(UI.t('log.qualityReset'));
+    UI.showToast(UI.t('toast.qualityReset'), 'success');
+  }
+
+  // Device discovery (WebRTC + macOS AVFoundation ffmpeg)
   async function detectDevices({ silent = false } = {}) {
     if (!silent) UI.log(UI.t('log.detecting'));
     try {
-      // 1. 获取系统诊断摄像头 (AVFoundation)
       let systemDevices = [];
       try {
         const response = await fetch('/api/system-cameras');
         if (response.ok) {
           const sysPayload = await response.json();
           systemDevices = sysPayload.devices || [];
-          
-          // 更新底部系统日志
-          UI.elements.systemDevicesList.innerHTML = '';
-          if (systemDevices.length === 0) {
-            UI.elements.systemDevicesList.innerHTML = `<li>${UI.t('log.noSystemCameras')}</li>`;
-          } else {
-            systemDevices.forEach(d => {
-              const li = document.createElement('li');
-              li.textContent = UI.t('device.systemIndex', { index: d.index, label: d.label });
-              UI.elements.systemDevicesList.appendChild(li);
-            });
+
+          if (UI.elements.systemDevicesList) {
+            UI.elements.systemDevicesList.innerHTML = '';
+            if (systemDevices.length === 0) {
+              UI.elements.systemDevicesList.innerHTML = `<li>${UI.t('log.noSystemCameras')}</li>`;
+            } else {
+              systemDevices.forEach((d) => {
+                const li = document.createElement('li');
+                li.textContent = UI.t('device.systemIndex', { index: d.index, label: d.label });
+                UI.elements.systemDevicesList.appendChild(li);
+              });
+            }
           }
         }
       } catch (err) {
         UI.log(UI.t('log.systemFetchFailed', { message: err.message }), 'warn');
       }
 
-      // 2. 获取浏览器摄像头 (WebRTC)
       let browserDevices = [];
       if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
-        // 请求一次权限以能够获取真实标签
-        try {
-          const tempStream = await navigator.mediaDevices.getUserMedia({ video: true }).catch(() => null);
-          if (tempStream) {
-            tempStream.getTracks().forEach(t => t.stop());
-          }
-        } catch(e) {}
-
         const all = await navigator.mediaDevices.enumerateDevices();
-        browserDevices = all.filter(d => d.kind === 'videoinput');
-        
-        // 更新底部浏览器设备日志
-        UI.elements.browserDevicesList.innerHTML = '';
-        if (browserDevices.length === 0) {
-          UI.elements.browserDevicesList.innerHTML = `<li>${UI.t('log.noBrowserCameras')}</li>`;
-        } else {
-          browserDevices.forEach((d, idx) => {
-            const li = document.createElement('li');
-            li.textContent = d.label || UI.t('log.browserCamera', { index: idx + 1 });
-            UI.elements.browserDevicesList.appendChild(li);
-          });
+        browserDevices = all.filter((d) => d.kind === 'videoinput');
+
+        if (UI.elements.browserDevicesList) {
+          UI.elements.browserDevicesList.innerHTML = '';
+          if (browserDevices.length === 0) {
+            UI.elements.browserDevicesList.innerHTML = `<li>${UI.t('log.noBrowserCameras')}</li>`;
+          } else {
+            browserDevices.forEach((d, idx) => {
+              const li = document.createElement('li');
+              li.textContent = d.label || UI.t('log.browserCamera', { index: idx + 1 });
+              UI.elements.browserDevicesList.appendChild(li);
+            });
+          }
         }
       }
 
-      // 3. 统一归并在下拉选择框中
-      // 重扫前记住用户当前选择，merge 后尽量保留
-      const previousValue = UI.elements.deviceSelect.value || '';
-      UI.elements.deviceSelect.innerHTML = '';
-      
-      // 先添加浏览器常规 WebRTC 设备
-      browserDevices.forEach((d, idx) => {
-        const opt = document.createElement('option');
-        opt.value = `webrtc:${d.deviceId}`;
-        opt.textContent = d.label || UI.t('device.needAuth', { index: idx + 1 });
-        opt.dataset.type = 'webrtc';
-        opt.dataset.label = d.label || UI.t('device.fallback', { index: idx + 1 });
-        UI.elements.deviceSelect.appendChild(opt);
-      });
+      const previousValue = UI.elements.deviceSelect ? UI.elements.deviceSelect.value || '' : '';
+      if (UI.elements.deviceSelect) {
+        UI.elements.deviceSelect.innerHTML = '';
 
-      // 再追加系统层有但浏览器 WebRTC 没有暴露的设备
-      // 注意：iPhone Continuity Camera 通过 WebRTC 比 ffmpeg 更稳定，
-      // 若已在浏览器列表里就不再重复追加 native 通道，避免用户选错
-      systemDevices.forEach(sys => {
-        const sysLower = sys.label.toLowerCase();
-        const existsInBrowser = browserDevices.some(b => {
-          if (!b.label) return false;
-          const bLower = b.label.toLowerCase();
-          // 双向包含检查，避免"Jack's iPhone" vs "FaceTime HD (Jack's iPhone)"之类的漏判
-          return bLower.includes(sysLower) || sysLower.includes(bLower);
+        browserDevices.forEach((d, idx) => {
+          const opt = document.createElement('option');
+          opt.value = `webrtc:${d.deviceId}`;
+          opt.textContent = d.label || UI.t('device.needAuth', { index: idx + 1 });
+          opt.dataset.type = 'webrtc';
+          opt.dataset.label = d.label || UI.t('device.fallback', { index: idx + 1 });
+          UI.elements.deviceSelect.appendChild(opt);
         });
 
-        if (!existsInBrowser) {
-          const opt = document.createElement('option');
-          opt.value = `native:${sys.index}`;
-          opt.textContent = UI.t('device.nativePrefix', { label: sys.label });
-          opt.dataset.type = 'native';
-          opt.dataset.index = sys.index;
-          opt.dataset.label = sys.label;
-          UI.elements.deviceSelect.appendChild(opt);
-        }
-      });
+        systemDevices.forEach((sys) => {
+          const sysLower = sys.label.toLowerCase();
+          const existsInBrowser = browserDevices.some((b) => {
+            if (!b.label) return false;
+            const bLower = b.label.toLowerCase();
+            return bLower.includes(sysLower) || sysLower.includes(bLower);
+          });
 
-      if (UI.elements.deviceSelect.options.length === 0) {
-        const opt = document.createElement('option');
-        opt.value = '';
-        opt.textContent = UI.t('device.none');
-        UI.elements.deviceSelect.appendChild(opt);
-        
-        UI.setStatus(UI.t('status.noDevices'), 'warn');
-        UI.log(UI.t('device.iphoneHelp'), 'warn');
-      } else {
-        // 选中策略：优先恢复用户之前选过的；否则 OPENAICAM > USB Camera > 第一项
-        let bestIndex = -1;
-        if (previousValue) {
-          for (let i = 0; i < UI.elements.deviceSelect.options.length; i++) {
-            if (UI.elements.deviceSelect.options[i].value === previousValue) {
-              bestIndex = i;
-              break;
+          if (!existsInBrowser) {
+            const opt = document.createElement('option');
+            opt.value = `native:${sys.index}`;
+            opt.textContent = UI.t('device.nativePrefix', { label: sys.label });
+            opt.dataset.type = 'native';
+            opt.dataset.index = sys.index;
+            opt.dataset.label = sys.label;
+            UI.elements.deviceSelect.appendChild(opt);
+          }
+        });
+
+        if (UI.elements.deviceSelect.options.length === 0) {
+          const opt = document.createElement('option');
+          opt.value = '';
+          opt.textContent = UI.t('device.none');
+          UI.elements.deviceSelect.appendChild(opt);
+
+          UI.setStatus(UI.t('status.noDevices'), 'warn');
+          UI.log(UI.t('device.iphoneHelp'), 'warn');
+        } else {
+          let bestIndex = -1;
+          if (previousValue) {
+            for (let i = 0; i < UI.elements.deviceSelect.options.length; i++) {
+              if (UI.elements.deviceSelect.options[i].value === previousValue) {
+                bestIndex = i;
+                break;
+              }
             }
           }
-        }
-        if (bestIndex === -1) {
-          bestIndex = pickPreferredCameraIndex(UI.elements.deviceSelect.options);
-        }
-        UI.elements.deviceSelect.selectedIndex = bestIndex;
+          if (bestIndex === -1) {
+            bestIndex = pickPreferredCameraIndex(UI.elements.deviceSelect.options);
+          }
+          UI.elements.deviceSelect.selectedIndex = bestIndex;
 
-        // 提示信息
-        const hasUnauthorised = browserDevices.some(d => !d.label);
-        if (hasUnauthorised && !silent) {
-          UI.setStatus(UI.t('status.unauthorized'), 'normal');
+          const hasUnauthorised = browserDevices.some((d) => !d.label);
+          if (hasUnauthorised && !silent) {
+            UI.setStatus(UI.t('status.unauthorized'), 'normal');
+          }
         }
       }
 
-      if (!silent) {
+      if (!silent && UI.elements.deviceSelect) {
         UI.log(UI.t('log.merged', { count: UI.elements.deviceSelect.options.length }));
       }
-      // 根据默认选中设备立即同步分辨率选择器状态
+
       updateResolutionSelectState();
 
-      // 检测 iPhone 是否出现：浏览器列表 / 系统列表任一看到都算
-      const hasIphoneInBrowser = browserDevices.some(d => /iphone/i.test(d.label || ''));
-      const hasIphoneInSystem = systemDevices.some(d => /iphone/i.test(d.label || ''));
+      const hasIphoneInBrowser = browserDevices.some((d) => /iphone/i.test(d.label || ''));
+      const hasIphoneInSystem = systemDevices.some((d) => /iphone/i.test(d.label || ''));
       const hasIphone = hasIphoneInBrowser || hasIphoneInSystem;
 
-      // 管理 iPhone 未检测提示卡片：扫到 iPhone 就隐藏，没扫到就显示
+      state.lastScan = { browserDevices, systemDevices, hasIphone };
+
       if (UI.elements.iphoneNotDetectedHint) {
         UI.elements.iphoneNotDetectedHint.hidden = hasIphone;
       }
 
-      // 返回设备摘要，供上层做"新设备 toast"对比
+      syncCameraUiChrome();
+
       return {
-        deviceValues: Array.from(UI.elements.deviceSelect.options).map(o => o.value),
-        deviceLabels: Array.from(UI.elements.deviceSelect.options).map(o => o.textContent),
+        deviceValues: UI.elements.deviceSelect
+          ? Array.from(UI.elements.deviceSelect.options).map((o) => o.value)
+          : [],
+        deviceLabels: UI.elements.deviceSelect
+          ? Array.from(UI.elements.deviceSelect.options).map((o) => o.textContent)
+          : [],
         hasIphone,
         hasIphoneInSystem,
         hasIphoneInBrowser,
@@ -175,25 +499,8 @@
     }
   }
 
-  // 顺时针旋转画面 90°，同步 CSS transform 到 video/img 和 annotation canvas
-  function rotate90() {
-    state.rotationDeg = (state.rotationDeg + 90) % 360;
-    applySoftwareFiltersToPreview();
-    if (window.AnnotationHandler) window.AnnotationHandler.resizeCanvas();
-    UI.log(UI.t('log.rotated', { deg: state.rotationDeg }));
-  }
-
-  // 重置旋转至 0°
-  function resetRotation() {
-    state.rotationDeg = 0;
-    applySoftwareFiltersToPreview();
-    if (window.AnnotationHandler) window.AnnotationHandler.resizeCanvas();
-    UI.log(UI.t('log.rotationReset'));
-  }
-
-  // 根据当前下拉选中设备类型，更新分辨率选择器的启用/禁用状态
-  // native 通道（ffmpeg）不支持分辨率指定，WebRTC 通道支持
   function updateResolutionSelectState() {
+    if (!UI.elements.deviceSelect || !UI.elements.resolutionMode) return;
     const selectedOption = UI.elements.deviceSelect.selectedOptions[0];
     if (!selectedOption || !selectedOption.value) {
       UI.elements.resolutionMode.disabled = false;
@@ -207,7 +514,6 @@
       : '';
   }
 
-  // OPENAICAM 优先，其次旧 USB Camera；分数越小越优先
   function pickPreferredCameraIndex(options) {
     let bestIndex = 0;
     let bestScore = Infinity;
@@ -215,7 +521,8 @@
       const text = options[i].textContent || '';
       let score = 99;
       if (/openaicam/i.test(text)) score = 0;
-      else if (/usb\s*camera/i.test(text)) score = 1;
+      else if (/iphone/i.test(text)) score = 1;
+      else if (/usb\s*camera/i.test(text)) score = 2;
       if (score < bestScore) {
         bestScore = score;
         bestIndex = i;
@@ -224,24 +531,21 @@
     return bestIndex;
   }
 
-  // 计算理想分辨率参数
   function getResolutionConstraints() {
-    const val = UI.elements.resolutionMode.value;
+    const val = UI.elements.resolutionMode ? UI.elements.resolutionMode.value : 'max';
     const frameRate = { ideal: 30 };
     if (val === '720p') return { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate };
     if (val === '1080p') return { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate };
-    // 最高：对准 OPENAICAM 原生 3840×3032；其他设备由浏览器降到各自最高
     return { width: { ideal: 3840 }, height: { ideal: 3032 }, frameRate };
   }
 
-  // 开流后：能拉到更高分辨率就拉；支持连续对焦就默认打开
   async function applyPreferredHardwareDefaults(track) {
     if (!track || typeof track.getCapabilities !== 'function') return;
 
     const caps = track.getCapabilities();
     const settings = track.getSettings ? track.getSettings() : {};
 
-    if (UI.elements.resolutionMode.value === 'max' && caps.width && caps.height) {
+    if (UI.elements.resolutionMode && UI.elements.resolutionMode.value === 'max' && caps.width && caps.height) {
       const maxW = caps.width.max;
       const maxH = caps.height.max;
       const curW = settings.width || 0;
@@ -251,7 +555,7 @@
           await track.applyConstraints({
             width: { ideal: maxW },
             height: { ideal: maxH },
-            frameRate: { ideal: 30 }
+            frameRate: { ideal: 30 },
           });
           UI.log(UI.t('log.maxRes', { width: maxW, height: maxH }));
         } catch (err) {
@@ -267,7 +571,7 @@
     if (continuousMode) {
       try {
         await track.applyConstraints({
-          advanced: [{ focusMode: continuousMode }]
+          advanced: [{ focusMode: continuousMode }],
         });
         UI.log(UI.t('log.continuousFocus'));
       } catch (err) {
@@ -276,19 +580,18 @@
     }
   }
 
-  // 开启摄像头
   async function start() {
-    // 先干净地关闭旧流
-    await stop();
+    await stop({ silent: true });
 
-    const selectedOption = UI.elements.deviceSelect.selectedOptions[0];
+    const selectedOption = UI.elements.deviceSelect && UI.elements.deviceSelect.selectedOptions[0];
     if (!selectedOption || !selectedOption.value) {
       UI.setStatus(UI.t('status.pickCamera'), 'warn');
+      UI.showToast(UI.t('status.pickCamera'), 'error');
       return;
     }
 
     const value = selectedOption.value;
-    state.currentDeviceLabel = selectedOption.dataset.label || 'Unknown Camera';
+    state.currentDeviceLabel = selectedOption.dataset.label || selectedOption.textContent || 'Unknown Camera';
 
     if (value.startsWith('webrtc:')) {
       state.currentDeviceType = 'webrtc';
@@ -301,291 +604,347 @@
     }
   }
 
-  // 1. 开启标准 WebRTC 通道
   async function startWebRTC(deviceId) {
+    setConnectionStatus('connecting', { firstFrameReady: false });
     UI.setStatus(UI.t('status.webrtcConnecting', { label: state.currentDeviceLabel }));
     try {
       const constraints = {
         video: {
           deviceId: deviceId ? { exact: deviceId } : undefined,
-          ...getResolutionConstraints()
+          ...getResolutionConstraints(),
         },
-        audio: false
+        audio: false,
       };
 
       state.stream = await navigator.mediaDevices.getUserMedia(constraints);
-      UI.elements.preview.srcObject = state.stream;
-      
       const [track] = state.stream.getVideoTracks();
       state.activeTrack = track;
-      
-      // 显示 WebRTC 容器，隐藏 native 容器
-      UI.elements.preview.hidden = false;
-      UI.elements.nativePreview.hidden = true;
-      UI.elements.standbyOverlay.hidden = true;
-      // 显示 A4 参考框
-      document.querySelector('.preview-wrap')?.classList.add('camera-live');
 
-      // 启用按钮状态
-      UI.elements.startCameraButton.disabled = true;
-      UI.elements.stopCameraButton.disabled = false;
-      UI.elements.captureButton.disabled = false;
-      UI.elements.resolutionMode.disabled = false; // 启用分辨率选择
+      // Refresh device labels if previously unauthorized, without stopping the live stream
+      if (track && track.label) {
+        state.currentDeviceLabel = track.label;
+      }
+      detectDevices({ silent: true }).catch(() => {});
 
-      // 调整画布尺寸
-      if (window.AnnotationHandler) {
-        window.AnnotationHandler.render();
+      // Explicit disconnect handling (never silently switch cameras)
+      if (track) {
+        track.addEventListener('ended', () => {
+          if (state.activeTrack !== track) return;
+          handleUnexpectedDisconnect(UI.t('status.disconnected', { label: state.currentDeviceLabel }));
+        });
       }
 
-      // 更新实际分辨率，尽量拉到设备最高，并打开连续对焦
-      UI.elements.preview.onloadedmetadata = async () => {
-        updateActualResolution();
+      UI.elements.preview.srcObject = state.stream;
+      UI.elements.preview.hidden = false;
+      UI.elements.nativePreview.hidden = true;
+      if (UI.elements.resolutionMode) UI.elements.resolutionMode.disabled = false;
+
+      const onFirstFrame = async () => {
+        if (state.activeTrack !== track) return;
+        const w = UI.elements.preview.videoWidth || 0;
+        const h = UI.elements.preview.videoHeight || 0;
+        if (w <= 0 || h <= 0) return;
+
+        state.sourceWidth = w;
+        state.sourceHeight = h;
         await applyPreferredHardwareDefaults(track);
         updateActualResolution();
         renderAdjustmentPanels(track);
+        setConnectionStatus('live', { firstFrameReady: true });
+        applyViewTransform();
+        UI.setStatus(UI.t('status.webrtcStarted', { label: state.currentDeviceLabel }), 'ok');
       };
 
-      UI.setStatus(UI.t('status.webrtcStarted', { label: state.currentDeviceLabel }), 'ok');
+      UI.elements.preview.onloadeddata = onFirstFrame;
+      UI.elements.preview.onresize = () => {
+        if (state.activeTrack !== track) return;
+        updateActualResolution();
+        applyViewTransform();
+      };
+      if (UI.elements.preview.readyState >= 2 && UI.elements.preview.videoWidth > 0) {
+        await onFirstFrame();
+      }
     } catch (err) {
+      setConnectionStatus('error', { firstFrameReady: false });
       UI.setStatus(UI.t('status.webrtcFailed', { message: err.message }), 'error');
-      await stop();
+      UI.showToast(UI.t('status.webrtcFailed', { message: err.message }), 'error');
+      await stop({ silent: true, preserveStatus: true });
     }
   }
 
-  // 2. 开启系统原生 (ffmpeg) 预览通道
   async function startNativePreview(deviceIndex) {
+    const gen = ++state.nativeGeneration;
+    setConnectionStatus('connecting', { firstFrameReady: false });
     UI.setStatus(UI.t('status.nativeConnecting', { label: state.currentDeviceLabel }));
     try {
-      // 禁用分辨率选择，原生由 ffmpeg 做定额预览
-      UI.elements.resolutionMode.disabled = true;
+      if (UI.elements.resolutionMode) UI.elements.resolutionMode.disabled = true;
 
       const response = await fetch('/api/native-preview/start', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           deviceIndex,
-          deviceLabel: state.currentDeviceLabel
-        })
+          deviceLabel: state.currentDeviceLabel,
+        }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || UI.t('error.nativeSession'));
+      if (gen !== state.nativeGeneration) return;
 
       state.nativeSessionId = data.sessionId;
-      
-      // 显示 native 预览图像，隐藏标准 WebRTC
       UI.elements.preview.hidden = true;
       UI.elements.nativePreview.hidden = false;
-      UI.elements.standbyOverlay.hidden = true;
-      // 显示 A4 参考框
-      document.querySelector('.preview-wrap')?.classList.add('camera-live');
 
-      UI.elements.startCameraButton.disabled = true;
-      UI.elements.stopCameraButton.disabled = false;
-      UI.elements.captureButton.disabled = false;
-
-      // 定期拉取最新帧图片
-      state.nativeRefreshTimer = setInterval(refreshNativeFrame, 200);
-
-      // 渲染画面调节控制 (Native 不支持硬件调节，直接显示软件调节面板)
+      // Render software quality panel (native ffmpeg does not expose WebRTC hardware capabilities)
       renderAdjustmentPanels(null);
 
       UI.elements.nativePreview.onload = () => {
-        updateActualResolution();
+        if (gen !== state.nativeGeneration || state.currentDeviceType !== 'native') return;
+        const w = UI.elements.nativePreview.naturalWidth || 0;
+        const h = UI.elements.nativePreview.naturalHeight || 0;
+        if (w <= 0 || h <= 0) return;
+
+        const sizeChanged = state.sourceWidth !== w || state.sourceHeight !== h;
+        state.sourceWidth = w;
+        state.sourceHeight = h;
+
+        if (!state.firstFrameReady) {
+          setConnectionStatus('live', { firstFrameReady: true });
+          UI.setStatus(UI.t('status.nativeStarted', { label: state.currentDeviceLabel }), 'ok');
+        }
+        if (sizeChanged || !state.firstFrameReady) {
+          updateActualResolution();
+          applyViewTransform();
+        }
       };
 
-      UI.setStatus(UI.t('status.nativeStarted', { label: state.currentDeviceLabel }), 'ok');
+      // Phase B will replace 200ms frame polling with lower-overhead streaming & lifecycle hardening
+      state.nativeRefreshTimer = setInterval(() => refreshNativeFrame(gen), 200);
+      refreshNativeFrame(gen);
     } catch (err) {
+      setConnectionStatus('error', { firstFrameReady: false });
       UI.setStatus(UI.t('status.nativeFailed', { message: err.message }), 'error');
-      await stop();
+      UI.showToast(UI.t('status.nativeFailed', { message: err.message }), 'error');
+      await stop({ silent: true, preserveStatus: true });
     }
   }
 
-  // 停止取景
-  async function stop() {
-    UI.log(UI.t('log.stopping'));
-    
-    // 停止 WebRTC 流
+  function handleUnexpectedDisconnect(message) {
+    UI.setStatus(message, 'error');
+    UI.showToast(message, 'error');
+    stop({ silent: true, preserveStatus: true, nextStatus: 'disconnected' });
+  }
+
+  async function stop({ silent = false, preserveStatus = false, nextStatus = 'idle' } = {}) {
+    if (!silent) UI.log(UI.t('log.stopping'));
+
+    state.nativeGeneration++;
+
     if (state.stream) {
-      state.stream.getTracks().forEach(t => t.stop());
+      state.stream.getTracks().forEach((t) => t.stop());
     }
     state.stream = null;
     state.activeTrack = null;
-    UI.elements.preview.srcObject = null;
-    UI.elements.preview.hidden = false;
+    if (UI.elements.preview) {
+      UI.elements.preview.onloadeddata = null;
+      UI.elements.preview.onresize = null;
+      UI.elements.preview.srcObject = null;
+      UI.elements.preview.hidden = true;
+    }
 
-    // 停止原生预览轮询
     if (state.nativeRefreshTimer) {
       clearInterval(state.nativeRefreshTimer);
       state.nativeRefreshTimer = null;
     }
+    state.nativeFrameLoading = false;
     if (state.nativeObjectUrl) {
       URL.revokeObjectURL(state.nativeObjectUrl);
       state.nativeObjectUrl = '';
     }
-    UI.elements.nativePreview.removeAttribute('src');
-    UI.elements.nativePreview.hidden = true;
+    if (UI.elements.nativePreview) {
+      UI.elements.nativePreview.onload = null;
+      UI.elements.nativePreview.removeAttribute('src');
+      UI.elements.nativePreview.hidden = true;
+    }
 
-    // 通知后端释放 ffmpeg 会话
     if (state.nativeSessionId) {
       const sessId = state.nativeSessionId;
       state.nativeSessionId = '';
       fetch('/api/native-preview/stop', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ sessionId: sessId })
+        body: JSON.stringify({ sessionId: sessId }),
       }).catch(() => {});
     }
 
+    if (state.syntheticSource && state.syntheticSource.parentNode) {
+      state.syntheticSource.remove();
+    }
+    state.syntheticSource = null;
+
     state.currentDeviceType = null;
     state.currentDeviceId = '';
+    state.sourceWidth = 0;
+    state.sourceHeight = 0;
     state.lastQuality = { exposure: 'unknown', brightness: 0 };
 
-    // 恢复按钮状态，隐藏 A4 参考框
-    UI.elements.startCameraButton.disabled = false;
-    UI.elements.stopCameraButton.disabled = true;
-    UI.elements.captureButton.disabled = true;
-    UI.elements.standbyOverlay.hidden = false;
-    document.querySelector('.preview-wrap')?.classList.remove('camera-live');
-    UI.elements.actualResolution.textContent = UI.t('res.actual');
-    
-    // 清空调节面板并显示不支持
+    if (UI.elements.actualResolution) {
+      UI.elements.actualResolution.textContent = UI.t('res.actual');
+    }
+
     disableAdjustmentPanels();
 
-    UI.setStatus(UI.t('status.cameraClosed'), 'normal');
+    if (!preserveStatus) {
+      setConnectionStatus('idle', { firstFrameReady: false });
+      if (!silent) UI.setStatus(UI.t('status.cameraClosed'), 'normal');
+    } else {
+      setConnectionStatus(nextStatus, { firstFrameReady: false });
+    }
   }
 
-  // 轮询获取原生预览帧
-  async function refreshNativeFrame() {
-    if (state.currentDeviceType !== 'native' || !state.nativeSessionId || state.nativeFrameLoading) return;
+  async function refreshNativeFrame(gen) {
+    if (
+      gen !== state.nativeGeneration
+      || state.currentDeviceType !== 'native'
+      || !state.nativeSessionId
+      || state.nativeFrameLoading
+    ) {
+      return;
+    }
     state.nativeFrameLoading = true;
     try {
-      const res = await fetch(`/api/native-preview/frame?sessionId=${encodeURIComponent(state.nativeSessionId)}&t=${Date.now()}`, { cache: 'no-store' });
+      const res = await fetch(
+        `/api/native-preview/frame?sessionId=${encodeURIComponent(state.nativeSessionId)}&t=${Date.now()}`,
+        { cache: 'no-store' }
+      );
+      if (gen !== state.nativeGeneration) return;
+      if (res.status === 404) {
+        handleUnexpectedDisconnect(UI.t('status.disconnected', { label: state.currentDeviceLabel }));
+        return;
+      }
       if (!res.ok) return;
       const blob = await res.blob();
+      if (gen !== state.nativeGeneration) return;
       if (state.nativeObjectUrl) {
         URL.revokeObjectURL(state.nativeObjectUrl);
       }
       state.nativeObjectUrl = URL.createObjectURL(blob);
       UI.elements.nativePreview.src = state.nativeObjectUrl;
-    } catch (e) {
-      // 容错忽略，等待下一轮轮询
+    } catch (_) {
+      // Tolerate transient poll errors; Phase B handles native stream reliability
     } finally {
       state.nativeFrameLoading = false;
     }
   }
 
-  // 更新分辨率显示并动态调整取景框的宽高比以保持标注 1:1 精确对齐
+  // Test/verification helper: attach a synthetic image/canvas fixture without touching any physical camera
+  function mountSyntheticSource(sourceEl, { width, height, label = 'Synthetic Grid Fixture' } = {}) {
+    state.currentDeviceType = 'synthetic';
+    state.currentDeviceLabel = label;
+    state.syntheticSource = sourceEl;
+    state.sourceWidth = width || sourceEl.naturalWidth || sourceEl.width || DEFAULT_SOURCE_WIDTH;
+    state.sourceHeight = height || sourceEl.naturalHeight || sourceEl.height || DEFAULT_SOURCE_HEIGHT;
+
+    if (UI.elements.preview) UI.elements.preview.hidden = true;
+    if (UI.elements.nativePreview) UI.elements.nativePreview.hidden = true;
+
+    sourceEl.classList.add('stage-media', 'synthetic-preview');
+    const stage = UI.elements.stageViewport || UI.elements.previewWrap;
+    if (stage && sourceEl.parentNode !== stage) {
+      stage.insertBefore(sourceEl, UI.elements.annotationCanvas || null);
+    }
+
+    renderAdjustmentPanels(null);
+    setConnectionStatus('live', { firstFrameReady: true });
+    updateActualResolution();
+    applyViewTransform();
+  }
+
   function updateActualResolution() {
-    let w = 0, h = 0;
+    let w = 0;
+    let h = 0;
     if (state.currentDeviceType === 'webrtc' && state.activeTrack) {
       const s = state.activeTrack.getSettings ? state.activeTrack.getSettings() : {};
-      w = s.width || UI.elements.preview.videoWidth || 0;
-      h = s.height || UI.elements.preview.videoHeight || 0;
-      UI.elements.actualResolution.textContent = w && h ? UI.t('res.actualValue', { width: w, height: h }) : UI.t('res.reading');
+      w = UI.elements.preview.videoWidth || s.width || 0;
+      h = UI.elements.preview.videoHeight || s.height || 0;
+      if (w > 0 && h > 0) {
+        state.sourceWidth = w;
+        state.sourceHeight = h;
+      }
+      if (UI.elements.actualResolution) {
+        UI.elements.actualResolution.textContent = w && h
+          ? UI.t('res.actualValue', { width: w, height: h })
+          : UI.t('res.reading');
+      }
     } else if (state.currentDeviceType === 'native') {
       w = UI.elements.nativePreview.naturalWidth || 0;
       h = UI.elements.nativePreview.naturalHeight || 0;
-      UI.elements.actualResolution.textContent = w && h ? UI.t('res.nativeValue', { width: w, height: h }) : UI.t('res.nativeReading');
-    } else {
-      UI.elements.actualResolution.textContent = UI.t('res.actual');
-    }
-
-    if (w > 0 && h > 0) {
-      const wrap = document.querySelector('.preview-wrap');
-      if (wrap) {
-        wrap.style.aspectRatio = `${w} / ${h}`;
-        if (window.AnnotationHandler) {
-          window.AnnotationHandler.resizeCanvas();
-        }
+      if (w > 0 && h > 0) {
+        state.sourceWidth = w;
+        state.sourceHeight = h;
       }
+      if (UI.elements.actualResolution) {
+        UI.elements.actualResolution.textContent = w && h
+          ? UI.t('res.nativeValue', { width: w, height: h })
+          : UI.t('res.nativeReading');
+      }
+    } else if (state.currentDeviceType === 'synthetic') {
+      w = state.sourceWidth;
+      h = state.sourceHeight;
+      if (UI.elements.actualResolution) {
+        UI.elements.actualResolution.textContent = UI.t('res.actualValue', { width: w, height: h });
+      }
+    } else if (UI.elements.actualResolution) {
+      UI.elements.actualResolution.textContent = UI.t('res.actual');
     }
   }
 
-  // 画面画质/亮度实时检测
   function measureBrightness() {
     const canvas = UI.elements.scratchCanvas;
+    if (!canvas) return { exposure: 'unknown', brightness: 0 };
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    
-    let sourceElement = null;
-    let sw = 0, sh = 0;
-
-    if (state.currentDeviceType === 'webrtc' && UI.elements.preview.videoWidth) {
-      sourceElement = UI.elements.preview;
-      sw = sourceElement.videoWidth;
-      sh = sourceElement.videoHeight;
-    } else if (state.currentDeviceType === 'native' && UI.elements.nativePreview.naturalWidth) {
-      sourceElement = UI.elements.nativePreview;
-      sw = sourceElement.naturalWidth;
-      sh = sourceElement.naturalHeight;
-    }
-
-    if (!sourceElement || sw <= 0 || sh <= 0) {
+    const src = getActiveSourceInfo();
+    if (!src.element || src.width <= 0 || src.height <= 0) {
       return { exposure: 'unknown', brightness: 0 };
     }
 
-    // 缩小便于高性能计算
     const evalSize = 120;
     canvas.width = evalSize;
-    canvas.height = Math.round(evalSize * (sh / sw));
-    
-    ctx.drawImage(sourceElement, 0, 0, canvas.width, canvas.height);
+    canvas.height = Math.max(1, Math.round(evalSize * (src.height / src.width)));
+    ctx.drawImage(src.element, 0, 0, canvas.width, canvas.height);
     const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
 
     let sum = 0;
     for (let i = 0; i < data.length; i += 4) {
-      // 常用亮度转换公式
-      sum += 0.2126 * data[i] + 0.7152 * data[i+1] + 0.0722 * data[i+2];
+      sum += 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
     }
     const brightness = Math.round(sum / (data.length / 4));
     let exposure = 'ok';
-    if (brightness >= 225) exposure = 'overexposed'; // 过曝
-    else if (brightness <= 48) exposure = 'underexposed'; // 过暗
+    if (brightness >= 225) exposure = 'overexposed';
+    else if (brightness <= 48) exposure = 'underexposed';
 
     return { exposure, brightness };
   }
 
-  // 每秒定时检测亮度质量并提示
   function checkQualityLoop() {
-    if (!state.currentDeviceType) return;
-    
+    if (!state.currentDeviceType || !state.firstFrameReady) return;
     const quality = measureBrightness();
     state.lastQuality = quality;
-
     if (quality.exposure === 'overexposed') {
       UI.setStatus(UI.t('status.overexposed', { value: quality.brightness }), 'warn');
     } else if (quality.exposure === 'underexposed') {
       UI.setStatus(UI.t('status.underexposed', { value: quality.brightness }), 'warn');
-    } else if (quality.exposure === 'ok') {
-      UI.setStatus(UI.t('status.exposureOk', { value: quality.brightness }), 'ok');
     }
   }
 
-  // 画面调节面板的动态逻辑
-  const numericControls = [
-    { key: 'zoom', labelKey: 'hw.zoom' },
-    { key: 'brightness', labelKey: 'hw.brightness' },
-    { key: 'contrast', labelKey: 'hw.contrast' },
-    { key: 'saturation', labelKey: 'hw.saturation' },
-    { key: 'sharpness', labelKey: 'hw.sharpness' },
-    { key: 'exposureCompensation', labelKey: 'hw.exposureCompensation' },
-    { key: 'focusDistance', labelKey: 'hw.focusDistance' },
-    { key: 'colorTemperature', labelKey: 'hw.colorTemperature' }
-  ];
-  const enumControls = [
-    { key: 'focusMode', labelKey: 'hw.focusMode' },
-    { key: 'exposureMode', labelKey: 'hw.exposureMode' },
-    { key: 'whiteBalanceMode', labelKey: 'hw.whiteBalanceMode' }
-  ];
-
-  // 禁用调节面板显示
   function disableAdjustmentPanels() {
-    UI.elements.cameraControlsPanel.classList.add('disabled');
-    UI.elements.hardwareControlsWrapper.hidden = true;
-    UI.elements.softwareControlsWrapper.hidden = true;
-    UI.elements.unsupportedControlsHint.hidden = false;
+    if (UI.elements.cameraControlsPanel) UI.elements.cameraControlsPanel.classList.add('disabled');
+    if (UI.elements.hardwareControlsWrapper) UI.elements.hardwareControlsWrapper.hidden = true;
+    if (UI.elements.softwareControlsWrapper) UI.elements.softwareControlsWrapper.hidden = true;
+    if (UI.elements.unsupportedControlsHint) UI.elements.unsupportedControlsHint.hidden = false;
+    if (UI.elements.qualityResetButton) UI.elements.qualityResetButton.disabled = true;
   }
 
-  // 获取硬件支持的初始值
   function getHardwareVal(settings, capability, key) {
     if (typeof settings[key] === 'number') return settings[key];
     if (capability && typeof capability.min === 'number' && typeof capability.max === 'number') {
@@ -594,12 +953,11 @@
     return 0;
   }
 
-  // 应用 WebRTC 硬件参数
   async function applyHardwareAdjustment(key, value) {
     if (state.currentDeviceType !== 'webrtc' || !state.activeTrack) return;
     try {
       await state.activeTrack.applyConstraints({
-        advanced: [{ [key]: value }]
+        advanced: [{ [key]: value }],
       });
       UI.log(UI.t('log.hwApplied', { key, value }));
     } catch (err) {
@@ -607,288 +965,209 @@
     }
   }
 
-  // 渲染画质控制项
-  function renderAdjustmentPanels(track) {
-    UI.elements.cameraControlsPanel.classList.remove('disabled');
-    
-    let hasHardware = false;
-    
-    // 1. 如果有 WebRTC 轨道且支持 getCapabilities
-    if (track && track.getCapabilities) {
-      const caps = track.getCapabilities();
-      const settings = track.getSettings ? track.getSettings() : {};
-      
+  // Capability-based hardware/software split without duplicating overlapping controls.
+  // View zoom is independent and never mixed into the quality panel.
+  function renderAdjustmentPanels(track, { preserveInitials = false } = {}) {
+    if (UI.elements.cameraControlsPanel) UI.elements.cameraControlsPanel.classList.remove('disabled');
+    if (UI.elements.qualityResetButton) UI.elements.qualityResetButton.disabled = false;
+
+    const caps = (track && typeof track.getCapabilities === 'function') ? track.getCapabilities() : null;
+    const settings = (track && typeof track.getSettings === 'function') ? track.getSettings() : {};
+    const split = root.DeskLensUiLogic.computeQualityControlSplit(caps);
+
+    state.activeHardwareNumericKeys = split.hardwareNumericKeys;
+    state.activeHardwareEnumKeys = split.hardwareEnumKeys;
+    state.activeSoftwareQualityKeys = split.softwareQualityKeys;
+
+    if (!preserveInitials) {
+      state.hardwareInitialValues = {};
+    }
+
+    const hwCount = split.hardwareNumericKeys.length + split.hardwareEnumKeys.length;
+    if (UI.elements.controlsList) {
       UI.elements.controlsList.innerHTML = '';
-      let hwCount = 0;
 
-      // 渲染数值控制
-      numericControls.forEach(ctrl => {
-        const cap = caps[ctrl.key];
-        if (cap && typeof cap.min === 'number' && typeof cap.max === 'number' && cap.min !== cap.max) {
-          const val = getHardwareVal(settings, cap, ctrl.key);
-          const step = cap.step || 1;
-          
-          const row = document.createElement('label');
-          row.className = 'control-row';
-          row.innerHTML = `
-            <span>${UI.t(ctrl.labelKey)}</span>
-            <input type="range" min="${cap.min}" max="${cap.max}" step="${step}" value="${val}" />
-            <output>${val}</output>
-          `;
-          
-          const input = row.querySelector('input');
-          const output = row.querySelector('output');
-          input.addEventListener('input', () => {
-            output.textContent = input.value;
-          });
-          input.addEventListener('change', () => {
-            applyHardwareAdjustment(ctrl.key, Number(input.value));
-          });
-
-          UI.elements.controlsList.appendChild(row);
-          hwCount++;
-        }
-      });
-
-      // 渲染枚举选择控制
-      enumControls.forEach(ctrl => {
-        const opts = caps[ctrl.key];
-        if (Array.isArray(opts) && opts.length > 0) {
-          const curVal = settings[ctrl.key] || opts[0];
-          
-          const row = document.createElement('label');
-          row.className = 'control-row';
-          row.innerHTML = `
-            <span>${UI.t(ctrl.labelKey)}</span>
-            <select class="styled-select"></select>
-          `;
-          
-          const select = row.querySelector('select');
-          opts.forEach(o => {
-            const opt = document.createElement('option');
-            opt.value = o;
-            opt.textContent = o;
-            opt.selected = (o === curVal);
-            select.appendChild(opt);
+      if (caps && hwCount > 0) {
+        numericControls
+          .filter((ctrl) => split.hardwareNumericKeys.includes(ctrl.key))
+          .forEach((ctrl) => {
+            const cap = caps[ctrl.key];
+            const val = getHardwareVal(settings, cap, ctrl.key);
+            if (!preserveInitials && state.hardwareInitialValues[ctrl.key] === undefined) {
+              state.hardwareInitialValues[ctrl.key] = val;
+            }
+            const step = cap.step || 1;
+            const row = document.createElement('label');
+            row.className = 'control-row';
+            row.innerHTML = `
+              <div class="control-row-head">
+                <span>${UI.t(ctrl.labelKey)}</span>
+                <output>${val}</output>
+              </div>
+              <input type="range" min="${cap.min}" max="${cap.max}" step="${step}" value="${val}" />
+            `;
+            const input = row.querySelector('input');
+            const output = row.querySelector('output');
+            input.addEventListener('input', () => {
+              output.textContent = input.value;
+            });
+            input.addEventListener('change', () => {
+              applyHardwareAdjustment(ctrl.key, Number(input.value));
+            });
+            UI.elements.controlsList.appendChild(row);
           });
 
-          select.addEventListener('change', () => {
-            applyHardwareAdjustment(ctrl.key, select.value);
+        enumControls
+          .filter((ctrl) => split.hardwareEnumKeys.includes(ctrl.key))
+          .forEach((ctrl) => {
+            const opts = caps[ctrl.key];
+            const curVal = settings[ctrl.key] || opts[0];
+            if (!preserveInitials && state.hardwareInitialValues[ctrl.key] === undefined) {
+              state.hardwareInitialValues[ctrl.key] = curVal;
+            }
+            const row = document.createElement('label');
+            row.className = 'control-row';
+            row.innerHTML = `
+              <div class="control-row-head">
+                <span>${UI.t(ctrl.labelKey)}</span>
+              </div>
+              <select class="styled-select"></select>
+            `;
+            const select = row.querySelector('select');
+            opts.forEach((o) => {
+              const opt = document.createElement('option');
+              opt.value = o;
+              opt.textContent = o;
+              opt.selected = o === curVal;
+              select.appendChild(opt);
+            });
+            select.addEventListener('change', () => {
+              applyHardwareAdjustment(ctrl.key, select.value);
+            });
+            UI.elements.controlsList.appendChild(row);
           });
-
-          UI.elements.controlsList.appendChild(row);
-          hwCount++;
-        }
-      });
-
-      if (hwCount > 0) {
-        hasHardware = true;
-        UI.elements.hardwareControlsWrapper.hidden = false;
-        UI.elements.unsupportedControlsHint.hidden = true;
-        UI.elements.softwareControlsWrapper.hidden = true; // 硬件支持时优先用硬件调节，屏蔽软件调节以防冲突
-        UI.log(UI.t('log.hwDetected', { count: hwCount }));
       }
     }
 
-    // 2. 如果不支持硬件参数（或者当前是原生预览），加载软件调节面板作为兜底
-    if (!hasHardware) {
-      UI.elements.hardwareControlsWrapper.hidden = true;
-      UI.elements.softwareControlsWrapper.hidden = false;
-      UI.elements.unsupportedControlsHint.hidden = true;
-      renderSoftwareControlsList();
+    if (UI.elements.hardwareControlsWrapper) {
+      UI.elements.hardwareControlsWrapper.hidden = hwCount === 0;
+    }
+
+    // Render non-overlapping software quality controls (brightness / contrast / saturation)
+    renderSoftwareControlsList(split.softwareQualityKeys);
+
+    if (UI.elements.softwareControlsWrapper) {
+      UI.elements.softwareControlsWrapper.hidden = split.softwareQualityKeys.length === 0;
+    }
+    if (UI.elements.unsupportedControlsHint) {
+      UI.elements.unsupportedControlsHint.hidden = hwCount > 0 || split.softwareQualityKeys.length > 0;
+    }
+
+    if (hwCount > 0) {
+      UI.log(UI.t('log.hwDetected', { count: hwCount }));
+    } else {
       UI.log(UI.t('log.softwareFallback'));
     }
   }
 
-  // 渲染软件滤镜调节组件
-  let softwareAdjustments = CaptureEffects.normalizeSoftwareAdjustments();
-
-  function renderSoftwareControlsList() {
+  function renderSoftwareControlsList(keys = state.activeSoftwareQualityKeys) {
+    if (!UI.elements.softwareControlsList) return;
     UI.elements.softwareControlsList.innerHTML = '';
-    
-    CaptureEffects.SOFTWARE_CONTROL_DEFS.forEach(def => {
+
+    const defs = CaptureEffects.SOFTWARE_CONTROL_DEFS.filter((def) => keys.includes(def.key));
+    defs.forEach((def) => {
       const val = softwareAdjustments[def.key];
       const row = document.createElement('label');
       row.className = 'control-row';
       row.innerHTML = `
-        <span>${UI.t(def.labelKey || def.label)}</span>
+        <div class="control-row-head">
+          <span>${UI.t(def.labelKey || def.label)}</span>
+          <output>${val}${def.unit}</output>
+        </div>
         <input type="range" min="${def.min}" max="${def.max}" step="${def.step}" value="${val}" />
-        <output>${val}${def.unit}</output>
       `;
-
       const input = row.querySelector('input');
       const output = row.querySelector('output');
       input.addEventListener('input', () => {
         softwareAdjustments[def.key] = Number(input.value);
         softwareAdjustments = CaptureEffects.normalizeSoftwareAdjustments(softwareAdjustments);
         output.textContent = `${softwareAdjustments[def.key]}${def.unit}`;
-        
-        // 实时修改预览画面滤镜
-        applySoftwareFiltersToPreview();
+        applyViewTransform();
       });
-
       UI.elements.softwareControlsList.appendChild(row);
     });
 
-    applySoftwareFiltersToPreview();
+    applyViewTransform();
   }
 
-  // 应用软件 CSS filter/transform 滤镜于画面预览上，同步旋转到标注画布
-  function applySoftwareFiltersToPreview() {
-    const filters = CaptureEffects.cssFilterForAdjustments(softwareAdjustments);
-    const scale = softwareAdjustments.zoom;
-    const rotStr = state.rotationDeg !== 0 ? ` rotate(${state.rotationDeg}deg)` : '';
-
-    const targetPreview = (state.currentDeviceType === 'native') ? UI.elements.nativePreview : UI.elements.preview;
-
-    // 应用效果到预览画面
-    targetPreview.style.filter = filters;
-    targetPreview.style.transform = `scale(${scale})${rotStr}`;
-    targetPreview.style.transformOrigin = 'center center';
-
-    // 标注画布同步旋转，保持视觉对齐
-    const canvas = UI.elements.annotationCanvas;
-    if (canvas) {
-      canvas.style.transform = rotStr.trim() || '';
-      canvas.style.transformOrigin = 'center center';
-    }
-  }
-
-  // 拍摄当前画面生成大图数据
+  // Generate WYSIWYG capture image using the exact same DeskLensGeometry transform (never includes UI)
   function generateCaptureFrame() {
-    let source = null;
-    let sw = 0, sh = 0;
-
-    if (state.currentDeviceType === 'webrtc') {
-      source = UI.elements.preview;
-      sw = source.videoWidth;
-      sh = source.videoHeight;
-    } else {
-      source = UI.elements.nativePreview;
-      sw = source.naturalWidth;
-      sh = source.naturalHeight;
-    }
-
-    if (!source || sw <= 0 || sh <= 0) {
+    const src = getActiveSourceInfo();
+    if (!src.element || src.width <= 0 || src.height <= 0) {
       throw new Error(UI.t('error.cameraNotReady'));
     }
 
+    const transform = getViewTransform();
+    const cropBox = root.AnnotationHandler ? root.AnnotationHandler.state.cropBox : null;
+    const plan = root.DeskLensGeometry.computeExportPlan(transform, { cropBox });
+    const { sx, sy, sWidth, sHeight } = plan.sourceRect;
+
     const canvas = UI.elements.scratchCanvas;
+    canvas.width = sWidth;
+    canvas.height = sHeight;
     const ctx = canvas.getContext('2d');
 
-    // 软件参数获取
-    const adj = CaptureEffects.normalizeSoftwareAdjustments(softwareAdjustments);
-    const hasCropBox = window.AnnotationHandler && window.AnnotationHandler.state.cropBox;
-
-    let targetWidth = sw;
-    let targetHeight = sh;
-    let sx = 0, sy = 0, sWidth = sw, sHeight = sh;
-
-    // 1. 如果用户划定了手动裁剪截图区域，执行裁剪剪切
-    if (hasCropBox) {
-      const box = window.AnnotationHandler.state.cropBox;
-      const x1 = Math.min(box.start.x, box.end.x);
-      const y1 = Math.min(box.start.y, box.end.y);
-      const boxW = Math.abs(box.end.x - box.start.x);
-      const boxH = Math.abs(box.end.y - box.start.y);
-
-      sx = Math.round(x1 * sw);
-      sy = Math.round(y1 * sh);
-      sWidth = Math.round(boxW * sw);
-      sHeight = Math.round(boxH * sh);
-      
-      targetWidth = sWidth;
-      targetHeight = sHeight;
-    } else {
-      // 2. 否则按常规软件缩放 (中心裁剪) 计算
-      const crop = CaptureEffects.computeZoomCrop({
-        sourceWidth: sw,
-        sourceHeight: sh,
-        zoom: adj.zoom
-      });
-      sx = crop.sx;
-      sy = crop.sy;
-      sWidth = crop.sWidth;
-      sHeight = crop.sHeight;
-    }
-
-    canvas.width = targetWidth;
-    canvas.height = targetHeight;
-
-    // 应用软件图像处理滤镜效果
-    ctx.filter = CaptureEffects.cssFilterForAdjustments(adj);
-
-    // 绘制主体图像
-    ctx.drawImage(
-      source,
-      sx, sy, sWidth, sHeight,  // 源取景范围
-      0, 0, targetWidth, targetHeight // 目标画布大小
-    );
-
+    ctx.filter = getEffectiveSoftwareFilterString();
+    ctx.drawImage(src.element, sx, sy, sWidth, sHeight, 0, 0, sWidth, sHeight);
     ctx.filter = 'none';
 
-    // 3. 将绘制好的红色标注图层覆盖其上（需要保证坐标转换正确）
-    if (window.AnnotationHandler) {
-      if (!hasCropBox) {
-        window.AnnotationHandler.drawOnCapture(ctx, targetWidth, targetHeight);
-      } else {
-        // 创建一个临时全尺寸画布绘制所有标注
-        const annoCanvas = document.createElement('canvas');
-        annoCanvas.width = sw;
-        annoCanvas.height = sh;
-        const annoCtx = annoCanvas.getContext('2d');
-        window.AnnotationHandler.drawOnCapture(annoCtx, sw, sh);
-
-        // 将标注画布的对应区域裁剪并贴到目标画布上
-        ctx.drawImage(
-          annoCanvas,
-          sx, sy, sWidth, sHeight,  // 裁剪源区域
-          0, 0, targetWidth, targetHeight // 目标贴图区域
-        );
-      }
+    if (root.AnnotationHandler) {
+      root.AnnotationHandler.drawOnCapture(ctx, {
+        sourceWidth: src.width,
+        sourceHeight: src.height,
+        sourceRect: plan.sourceRect,
+      });
     }
 
-    // 如有旋转，将最终合成图旋转后输出
-    if (state.rotationDeg !== 0) {
-      const rad = (state.rotationDeg * Math.PI) / 180;
-      const isSwapped = state.rotationDeg === 90 || state.rotationDeg === 270;
+    let finalCanvas = canvas;
+    if (plan.rotationDeg !== 0) {
+      const rad = (plan.rotationDeg * Math.PI) / 180;
       const rotCanvas = document.createElement('canvas');
+      rotCanvas.width = plan.outputWidth;
+      rotCanvas.height = plan.outputHeight;
       const rotCtx = rotCanvas.getContext('2d');
-      rotCanvas.width = isSwapped ? targetHeight : targetWidth;
-      rotCanvas.height = isSwapped ? targetWidth : targetHeight;
       rotCtx.translate(rotCanvas.width / 2, rotCanvas.height / 2);
       rotCtx.rotate(rad);
-      rotCtx.drawImage(canvas, -targetWidth / 2, -targetHeight / 2, targetWidth, targetHeight);
-      return {
-        imageData: rotCanvas.toDataURL('image/jpeg', 0.92),
-        width: rotCanvas.width,
-        height: rotCanvas.height,
-        softwareAdjustments: adj,
-        annotationCount: window.AnnotationHandler ? window.AnnotationHandler.state.shapes.length : 0,
-        isCropped: !!hasCropBox
-      };
+      rotCtx.drawImage(canvas, -sWidth / 2, -sHeight / 2, sWidth, sHeight);
+      finalCanvas = rotCanvas;
     }
 
+    const adj = CaptureEffects.normalizeSoftwareAdjustments({
+      zoom: state.zoom,
+      brightness: softwareAdjustments.brightness,
+      contrast: softwareAdjustments.contrast,
+      saturation: softwareAdjustments.saturation,
+    });
+
     return {
-      imageData: canvas.toDataURL('image/jpeg', 0.92),
-      width: targetWidth,
-      height: targetHeight,
+      imageData: finalCanvas.toDataURL('image/jpeg', 0.92),
+      width: finalCanvas.width,
+      height: finalCanvas.height,
       softwareAdjustments: adj,
-      annotationCount: window.AnnotationHandler ? window.AnnotationHandler.state.shapes.length : 0,
-      isCropped: !!hasCropBox
+      annotationCount: root.AnnotationHandler ? root.AnnotationHandler.state.shapes.length : 0,
+      isCropped: plan.isCropped,
+      exportPlan: plan,
     };
   }
 
-  // 拍照保存
   async function capture() {
-    UI.elements.captureButton.disabled = true;
+    if (UI.elements.captureButton) UI.elements.captureButton.disabled = true;
+    if (UI.elements.fsCaptureButton) UI.elements.fsCaptureButton.disabled = true;
     UI.setStatus(UI.t('status.saving'), 'normal');
-    
+
     try {
-      // 生成最终待保存的 JPG 像素
       const frame = generateCaptureFrame();
-      
-      // 触发快门闪屏特效
+
       if (UI.elements.shutterFlash) {
         UI.elements.shutterFlash.hidden = false;
         UI.elements.shutterFlash.classList.add('flash-active');
@@ -900,12 +1179,10 @@
         UI.elements.shutterFlash.addEventListener('animationend', onFlashEnd);
       }
 
-      // 读取元数据标签预设值
-      const subject = UI.elements.presetSubject ? UI.elements.presetSubject.value : 'math';
+      const subject = UI.elements.presetSubject ? UI.elements.presetSubject.value : 'none';
       const difficulty = UI.elements.presetDifficulty ? UI.elements.presetDifficulty.value : 'none';
       const notes = UI.elements.presetNotes ? UI.elements.presetNotes.value : '';
 
-      // 保存到本地
       const response = await fetch('/api/captures', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -920,37 +1197,47 @@
           quality: {
             exposure: state.lastQuality.exposure,
             brightness: state.lastQuality.brightness,
-            capture_mode: state.currentDeviceType === 'webrtc' ? 'webrtc-stream' : 'native-ffmpeg-preview',
+            capture_mode: state.currentDeviceType === 'webrtc'
+              ? 'webrtc-stream'
+              : state.currentDeviceType === 'native'
+                ? 'native-ffmpeg-preview'
+                : 'synthetic',
             is_cropped: frame.isCropped,
             annotation_count: frame.annotationCount,
-            software_adjustments: frame.softwareAdjustments
-          }
-        })
+            software_adjustments: frame.softwareAdjustments,
+            capture_geometry: frame.exportPlan,
+          },
+        }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || UI.t('error.save'));
 
-      // 添加到最近列表
-      if (window.RecentHandler) {
-        window.RecentHandler.addRecentCapture(data, frame.imageData);
+      if (root.RecentHandler) {
+        root.RecentHandler.addRecentCapture(data, frame.imageData);
       }
 
-      // 清除截图选区以防阻碍下次拍照
-      if (window.AnnotationHandler) {
-        window.AnnotationHandler.state.cropBox = null;
-        if (typeof window.AnnotationHandler.hideCropToolbar === 'function') {
-          window.AnnotationHandler.hideCropToolbar();
-        }
-        window.AnnotationHandler.render();
+      if (root.AnnotationHandler) {
+        root.AnnotationHandler.clearCropSelection();
       }
 
       UI.setStatus(UI.t('status.saved', { path: data.imagePath }), 'ok');
+
       if (frame.isCropped) {
         try {
-          await window.DeskLensClipboard.copyImageSource(frame.imageData);
+          await root.DeskLensClipboard.copyImageSource(frame.imageData);
           UI.showToast(UI.t('toast.copiedSaved'), 'success');
         } catch (_) {
-          UI.showToast(UI.t('toast.copiedSavedFallback'), 'error');
+          UI.showToast(UI.t('toast.copiedSavedFallback'), 'error', {
+            actionLabel: UI.t('toast.retryCopy'),
+            onAction: async () => {
+              try {
+                await root.DeskLensClipboard.copyImageSource(frame.imageData);
+                UI.showToast(UI.t('toast.copiedImage'), 'success');
+              } catch (__) {
+                UI.showToast(UI.t('toast.copyImageFallback'), 'error');
+              }
+            },
+          });
         }
       } else {
         UI.showToast(UI.t('toast.captureSaved'), 'success');
@@ -959,16 +1246,18 @@
       UI.setStatus(UI.t('status.captureFailed', { message: err.message }), 'error');
       UI.showToast(UI.t('status.captureFailed', { message: err.message }), 'error');
     } finally {
-      UI.elements.captureButton.disabled = false;
+      syncCameraUiChrome();
     }
   }
 
-  // 暴露的接口
   function refreshLocalizedUi() {
     updateActualResolution();
     updateResolutionSelectState();
+    syncCameraUiChrome();
     if (state.currentDeviceType) {
-      renderAdjustmentPanels(state.currentDeviceType === 'webrtc' ? state.activeTrack : null);
+      renderAdjustmentPanels(state.currentDeviceType === 'webrtc' ? state.activeTrack : null, {
+        preserveInitials: true,
+      });
     }
   }
 
@@ -978,10 +1267,22 @@
     start,
     stop,
     capture,
+    generateCaptureFrame,
     checkQualityLoop,
     updateResolutionSelectState,
+    getViewTransform,
+    applyViewTransform,
+    setFitMode,
+    setZoom,
+    zoomIn,
+    zoomOut,
+    panBy,
     rotate90,
+    resetView,
     resetRotation,
-    refreshLocalizedUi
+    resetQuality,
+    refreshLocalizedUi,
+    syncCameraUiChrome,
+    mountSyntheticSource,
   };
 })(window);

@@ -1,67 +1,117 @@
-// ui.js - DOM references, toasts, and the diagnostics log
+// ui.js - DOM references, actionable toasts, status, and runtime diagnostics log
 (function exposeUI(root) {
   if (root.I18n) root.I18n.init();
 
   const elements = {
+    // Device & camera controls
     deviceSelect: document.getElementById('deviceSelect'),
-    resolutionMode: document.getElementById('resolutionMode'),
-    preview: document.getElementById('preview'),
-    nativePreview: document.getElementById('nativePreview'),
-    annotationCanvas: document.getElementById('annotationCanvas'),
+    deviceSelectorBtn: document.getElementById('deviceSelectorBtn'),
+    deviceTriggerLabel: document.getElementById('deviceTriggerLabel'),
+    deviceStatusPill: document.getElementById('deviceStatusPill'),
+    devicePopover: document.getElementById('devicePopover'),
+    devicePopoverList: document.getElementById('devicePopoverList'),
+    iphoneNotDetectedHint: document.getElementById('iphoneNotDetectedHint'),
     startCameraButton: document.getElementById('startCameraButton'),
     stopCameraButton: document.getElementById('stopCameraButton'),
     refreshDevicesButton: document.getElementById('refreshDevicesButton'),
-    captureButton: document.getElementById('captureButton'),
-    openFolderButton: document.getElementById('openFolderButton'),
-    qualityHint: document.getElementById('qualityHint'),
+    resolutionMode: document.getElementById('resolutionMode'),
     actualResolution: document.getElementById('actualResolution'),
-    controlsList: document.getElementById('controlsList'),
-    softwareControlsList: document.getElementById('softwareControlsList'),
-    browserDevicesList: document.getElementById('browserDevicesList'),
-    systemDevicesList: document.getElementById('systemDevicesList'),
-    recentList: document.getElementById('recentList'),
+    qualityHint: document.getElementById('qualityHint'),
+
+    // Top bar actions
+    captureButton: document.getElementById('captureButton'),
+    selectCopyButton: document.getElementById('selectCopyButton'),
+    cleanModeButton: document.getElementById('cleanModeButton'),
+    settingsButton: document.getElementById('settingsButton'),
+
+    // Stage & media
+    previewWrap: document.getElementById('previewWrap'),
+    stageViewport: document.getElementById('stageViewport') || document.getElementById('previewWrap'),
+    preview: document.getElementById('preview'),
+    nativePreview: document.getElementById('nativePreview'),
+    annotationCanvas: document.getElementById('annotationCanvas'),
     scratchCanvas: document.getElementById('scratchCanvas'),
-    standbyOverlay: document.getElementById('standbyOverlay'),
-    annotationToolbar: document.getElementById('annotationToolbar'),
-    clearAnnotationsButton: document.getElementById('clearAnnotationsButton'),
-    undoButton: document.getElementById('undoButton'),
-    colorPicker: document.getElementById('colorPicker'),
-    toggleLogButton: document.getElementById('toggleLogButton'),
-    logDrawer: document.querySelector('.log-drawer'),
-    logsConsole: document.getElementById('logsConsole'),
-    cameraControls: document.getElementById('cameraControls'),
-    cameraControlsPanel: document.getElementById('cameraControls'),
-    hardwareControlsWrapper: document.getElementById('hardwareControlsWrapper'),
-    softwareControlsWrapper: document.getElementById('softwareControlsWrapper'),
-    unsupportedControlsHint: document.getElementById('unsupportedControlsHint'),
-    presetSubject: document.getElementById('presetSubject'),
-    presetDifficulty: document.getElementById('presetDifficulty'),
-    presetNotes: document.getElementById('presetNotes'),
     shutterFlash: document.getElementById('shutterFlash'),
-    toastContainer: document.getElementById('toastContainer'),
-    a4GuideMode: document.getElementById('a4GuideMode'),
-    a4Guide: document.getElementById('a4Guide'),
+    standbyOverlay: document.getElementById('standbyOverlay'),
+
+    // Left reusable annotation toolbar
+    leftToolbar: document.getElementById('leftToolbar'),
+    leftToolbarDragHandle: document.getElementById('leftToolbarDragHandle'),
+    toolbarToggleBtn: document.getElementById('toolbarToggleBtn'),
+    annotationToolbar: document.getElementById('annotationToolbar'),
+    undoButton: document.getElementById('undoButton'),
+    clearAnnotationsButton: document.getElementById('clearAnnotationsButton'),
+    colorPicker: document.getElementById('colorPicker'),
+    customColorButton: document.getElementById('customColorButton'),
+    colorPickerPopover: document.getElementById('colorPickerPopover'),
+
+    // Crop & text overlays
     cropActionToolbar: document.getElementById('cropActionToolbar'),
     cropConfirmButton: document.getElementById('cropConfirmButton'),
     cropCancelButton: document.getElementById('cropCancelButton'),
+
+    // Bottom bar (normal mode)
+    historyButton: document.getElementById('historyButton'),
+    historyPopover: document.getElementById('historyPopover'),
+    recentStrip: document.getElementById('recentStrip'),
+    recentList: document.getElementById('recentList'),
+    recentEmptyHint: document.getElementById('recentEmptyHint'),
+    openFolderButton: document.getElementById('openFolderButton'),
+    settingsOpenFolderButton: document.getElementById('settingsOpenFolderButton'),
+    qualityButton: document.getElementById('qualityButton'),
+    panToolButton: document.getElementById('panToolButton'),
+    zoomOutButton: document.getElementById('zoomOutButton'),
+    zoomInButton: document.getElementById('zoomInButton'),
     rotate90Button: document.getElementById('rotate90Button'),
-    resetRotationButton: document.getElementById('resetRotationButton'),
-    previewWrap: document.getElementById('previewWrap'),
-    leftToolbar: document.getElementById('leftToolbar'),
-    toolbarToggleBtn: document.getElementById('toolbarToggleBtn'),
-    rightToolbar: document.getElementById('rightToolbar'),
-    rightToolbarToggleBtn: document.getElementById('rightToolbarToggleBtn'),
+    resetViewButton: document.getElementById('resetViewButton'),
     fullscreenToggleBtn: document.getElementById('fullscreenToggleBtn'),
-    cameraControlsToggle: document.getElementById('cameraControlsToggle'),
-    recentCapturesToggle: document.getElementById('recentCapturesToggle'),
-    recentCapturesBody: document.getElementById('recentCapturesBody'),
-    iphoneNotDetectedHint: document.getElementById('iphoneNotDetectedHint'),
-    langToggle: document.getElementById('langToggle'),
-    cleanModeButton: document.getElementById('cleanModeButton'),
+
+    // Fullscreen floating bottom toolbar
+    fullscreenToolbar: document.getElementById('fullscreenToolbar'),
+    fullscreenToolbarDragHandle: document.getElementById('fullscreenToolbarDragHandle'),
+    fsCaptureButton: document.getElementById('fsCaptureButton'),
+    fsSelectCopyButton: document.getElementById('fsSelectCopyButton'),
+    fsQualityButton: document.getElementById('fsQualityButton'),
+    fsPanToolButton: document.getElementById('fsPanToolButton'),
+    fsZoomOutButton: document.getElementById('fsZoomOutButton'),
+    fsZoomInButton: document.getElementById('fsZoomInButton'),
+    fsRotate90Button: document.getElementById('fsRotate90Button'),
+    fsResetViewButton: document.getElementById('fsResetViewButton'),
+    fsExitFullscreenButton: document.getElementById('fsExitFullscreenButton'),
+
+    // Presentation / clean transient bottom bar
     cleanModeBar: document.getElementById('cleanModeBar'),
     cleanAnnotateButton: document.getElementById('cleanAnnotateButton'),
     cleanCropButton: document.getElementById('cleanCropButton'),
     cleanExitButton: document.getElementById('cleanExitButton'),
+
+    // Quality popover
+    qualityPopover: document.getElementById('qualityPopover'),
+    cameraControls: document.getElementById('cameraControls'),
+    cameraControlsPanel: document.getElementById('cameraControls'),
+    hardwareControlsWrapper: document.getElementById('hardwareControlsWrapper'),
+    softwareControlsWrapper: document.getElementById('softwareControlsWrapper'),
+    controlsList: document.getElementById('controlsList'),
+    softwareControlsList: document.getElementById('softwareControlsList'),
+    unsupportedControlsHint: document.getElementById('unsupportedControlsHint'),
+    qualityResetButton: document.getElementById('qualityResetButton'),
+
+    // Settings popover
+    settingsPopover: document.getElementById('settingsPopover'),
+    langToggle: document.getElementById('langToggle'),
+    langEnBtn: document.getElementById('langEnBtn'),
+    langZhBtn: document.getElementById('langZhBtn'),
+    settingsOpenQualityBtn: document.getElementById('settingsOpenQualityBtn'),
+    presetSubject: document.getElementById('presetSubject'),
+    presetDifficulty: document.getElementById('presetDifficulty'),
+    presetNotes: document.getElementById('presetNotes'),
+    diagnosticsRefreshBtn: document.getElementById('diagnosticsRefreshBtn'),
+    browserDevicesList: document.getElementById('browserDevicesList'),
+    systemDevicesList: document.getElementById('systemDevicesList'),
+    logsConsole: document.getElementById('logsConsole'),
+
+    // Toasts
+    toastContainer: document.getElementById('toastContainer'),
   };
 
   function t(key, vars) {
@@ -85,32 +135,47 @@
     log(message, tone === 'error' ? 'error' : tone === 'warn' ? 'warn' : 'info');
   }
 
-  function showToast(message, type = 'success') {
+  function showToast(message, type = 'success', { actionLabel, onAction, duration } = {}) {
     if (!elements.toastContainer) return;
     const toast = document.createElement('div');
     toast.className = `toast-item toast-${type}`;
+    toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
 
     const iconSvg = type === 'success'
-      ? `<svg width="14" height="14" viewBox="0 0 14 14" fill="none" style="flex-shrink:0;"><circle cx="7" cy="7" r="6" stroke="currentColor" stroke-width="1.2"/><path d="M4.5 7L6 8.5L9.5 5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`
-      : `<svg width="14" height="14" viewBox="0 0 14 14" fill="none" style="flex-shrink:0;"><circle cx="7" cy="7" r="6" stroke="currentColor" stroke-width="1.2"/><path d="M4.5 4.5L9.5 9.5M9.5 4.5L4.5 9.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+      ? '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="6" stroke="currentColor" stroke-width="1.4"/><path d="M4.5 7L6.2 8.7L9.5 5.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+      : '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="6" stroke="currentColor" stroke-width="1.4"/><path d="M4.8 4.8L9.2 9.2M9.2 4.8L4.8 9.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
 
-    toast.innerHTML = `${iconSvg}<span></span>`;
-    toast.querySelector('span').textContent = message;
+    const iconWrap = document.createElement('span');
+    iconWrap.className = 'toast-icon';
+    iconWrap.innerHTML = iconSvg;
+
+    const textSpan = document.createElement('span');
+    textSpan.className = 'toast-text';
+    textSpan.textContent = message;
+
+    toast.appendChild(iconWrap);
+    toast.appendChild(textSpan);
+
+    if (actionLabel && typeof onAction === 'function') {
+      const actionBtn = document.createElement('button');
+      actionBtn.type = 'button';
+      actionBtn.className = 'toast-action-btn';
+      actionBtn.textContent = actionLabel;
+      actionBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        onAction();
+        toast.remove();
+      });
+      toast.appendChild(actionBtn);
+    }
+
     elements.toastContainer.appendChild(toast);
 
-    toast.addEventListener('animationend', () => {
-      toast.remove();
-    });
-  }
-
-  if (elements.toggleLogButton && elements.logDrawer) {
-    elements.toggleLogButton.addEventListener('click', () => {
-      const isCollapsed = elements.logDrawer.classList.toggle('collapsed');
-      const indicator = elements.toggleLogButton.querySelector('.drawer-indicator');
-      if (indicator) {
-        indicator.textContent = isCollapsed ? t('log.expand') : t('log.collapse');
-      }
-    });
+    const ttl = duration || (actionLabel ? 6000 : 3200);
+    setTimeout(() => {
+      toast.classList.add('toast-leaving');
+      setTimeout(() => toast.remove(), 220);
+    }, ttl);
   }
 
   root.UI = {

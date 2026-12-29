@@ -33,7 +33,8 @@ test('camera controls render from device capabilities and support software fallb
   assert.match(cameraJs, /applyConstraints/);
   assert.match(cameraJs, /renderAdjustmentPanels/);
   assert.match(cameraJs, /renderSoftwareControlsList/);
-  assert.match(cameraJs, /computeZoomCrop/);
+  assert.match(cameraJs, /computeExportPlan/);
+  assert.match(cameraJs, /computeQualityControlSplit/);
   assert.match(cameraJs, /software_adjustments/);
   assert.match(cameraJs, /zoom/);
   assert.match(cameraJs, /brightness/);
@@ -91,25 +92,21 @@ test('native preview sessions start, poll frames, and stop cleanly', () => {
   assert.match(cameraJs, /\/api\/native-preview\/stop/);
   assert.match(cameraJs, /nativeRefreshTimer/);
   assert.match(cameraJs, /nativePreview\.src/);
-  assert.match(cameraJs, /drawImage\(\s*source/);
+  assert.match(cameraJs, /drawImage\(\s*src\.element/);
   assert.match(stylesCss, /\.preview-wrap video,\s*\.preview-wrap \.native-preview/);
   assert.match(stylesCss, /\[hidden\]/);
 });
 
-test('labels, A4 guides, shutter/toast feedback, recent delete, and panel chrome stay wired', () => {
+test('labels, no A4 UI, shutter/toast feedback, recent delete, and v1.1 panel chrome stay wired', () => {
   assert.match(indexHtml, /id="presetSubject"/);
   assert.match(indexHtml, /id="presetDifficulty"/);
   assert.match(indexHtml, /id="presetNotes"/);
   assert.match(uiJs, /presetSubject:\s*document\.getElementById/);
   assert.match(cameraJs, /presetSubject/);
 
-  assert.match(indexHtml, /id="a4GuideMode"/);
-  assert.match(indexHtml, /id="a4Guide"/);
-  assert.match(uiJs, /a4GuideMode:\s*document\.getElementById/);
-  assert.match(appJs, /a4GuideMode\.addEventListener\('change'/);
-  assert.match(stylesCss, /\.a4-guide\.a4-portrait/);
-  assert.match(stylesCss, /\.a4-guide\.a4-landscape/);
-  assert.match(stylesCss, /\.a4-guide\.a4-off/);
+  // v1.1 removes A4 guide UI and bottom-bar save path
+  assert.doesNotMatch(indexHtml, /id="a4GuideMode"/);
+  assert.doesNotMatch(indexHtml, /id="a4Guide"/);
 
   assert.match(indexHtml, /id="toastContainer"/);
   assert.match(indexHtml, /id="shutterFlash"/);
@@ -124,6 +121,7 @@ test('labels, A4 guides, shutter/toast feedback, recent delete, and panel chrome
 
   assert.match(indexHtml, /id="fullscreenToggleBtn"/);
   assert.match(indexHtml, /id="toolbarToggleBtn"/);
+  assert.match(indexHtml, /id="fullscreenToolbar"/);
   assert.match(uiJs, /fullscreenToggleBtn:\s*document\.getElementById/);
   assert.match(uiJs, /toolbarToggleBtn:\s*document\.getElementById/);
   assert.match(appJs, /fullscreenToggleBtn\.addEventListener\('click'/);
@@ -131,6 +129,7 @@ test('labels, A4 guides, shutter/toast feedback, recent delete, and panel chrome
   assert.match(stylesCss, /\.left-toolbar\s*\{\s*position:\s*absolute/);
   assert.match(stylesCss, /\.preview-wrap:fullscreen/);
 
-  assert.match(indexHtml, /id="cameraControlsToggle"/);
-  assert.match(appJs, /cameraControlsToggle\.addEventListener\('click'/);
+  assert.match(indexHtml, /id="qualityButton"/);
+  assert.match(indexHtml, /id="qualityPopover"/);
+  assert.match(appJs, /qualityButton\.addEventListener\('click'/);
 });

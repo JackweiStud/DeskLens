@@ -27,12 +27,20 @@ test('i18n dictionaries stay aligned and default to English unless Chinese is st
   assert.equal(i18n.t('toast.copiedSaved'), 'Copied to clipboard & saved');
 });
 
-test('header exposes a one-click EN / 中文 switcher with persistence hooks', () => {
-  assert.match(indexHtml, /id="langToggle"/);
-  assert.match(indexHtml, /EN \/ 中文/);
+test('settings popover exposes EN / 中文 switcher (not in top bar) with persistence hooks', () => {
+  const topBarMatch = indexHtml.match(/<header class="top-bar"[\s\S]*?<\/header>/);
+  assert.ok(topBarMatch, 'top bar should exist');
+  assert.doesNotMatch(topBarMatch[0], /id="langToggle"/);
+
+  const settingsMatch = indexHtml.match(/id="settingsPopover"[\s\S]*?<\/div>\s*<!-- Floating History Popover -->/);
+  assert.ok(settingsMatch, 'settings popover should exist');
+  assert.match(settingsMatch[0], /id="langToggle"/);
+  assert.match(settingsMatch[0], /id="langEnBtn"/);
+  assert.match(settingsMatch[0], /id="langZhBtn"/);
   assert.match(indexHtml, /\/i18n\.js/);
-  assert.match(appJs, /langToggle\.addEventListener\('click'/);
-  assert.match(appJs, /toggleLanguage/);
+  assert.match(appJs, /langEnBtn\.addEventListener\('click'/);
+  assert.match(appJs, /langZhBtn\.addEventListener\('click'/);
+  assert.match(appJs, /setLanguage/);
   assert.equal(i18n.STORAGE_KEY, 'desklens-lang');
 });
 
