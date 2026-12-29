@@ -258,18 +258,25 @@ textarea:focus-visible,
 }
 
 .primary-action-btn {
-  background: var(--accent-blue);
-  border: 1px solid transparent;
-  color: #ffffff;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
   font-weight: 600;
 }
 
 .primary-action-btn:hover:not(:disabled) {
-  background: var(--accent-blue-hover);
+  background: #f3f4f6;
+  border-color: var(--border-strong);
 }
 
 .primary-action-btn.active {
-  box-shadow: 0 0 0 3px var(--accent-ring);
+  background: var(--accent-blue);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.primary-action-btn.active:hover:not(:disabled) {
+  background: var(--accent-blue-hover);
 }
 
 .ghost-btn {

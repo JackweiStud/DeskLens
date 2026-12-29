@@ -82,7 +82,7 @@
           <span class="btn-label" data-i18n="btn.capture">Capture</span>
         </button>
 
-        <button id="selectCopyButton" type="button" class="primary-action-btn" data-tool="crop" data-tool-force="true" aria-pressed="false" data-i18n-title="btn.selectCopyTitle" title="Select a region to crop and copy">
+        <button id="selectCopyButton" type="button" class="primary-action-btn active" data-tool="crop" data-tool-force="true" aria-pressed="true" data-i18n-title="btn.selectCopyTitle" title="Select a region to crop and copy">
           <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <path d="M4 7V5.2C4 4.5 4.5 4 5.2 4H7M13 4H14.8C15.5 4 16 4.5 16 5.2V7M16 13V14.8C16 15.5 15.5 16 14.8 16H13M7 16H5.2C4.5 16 4 15.5 4 14.8V13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
             <path d="M9.2 4H10.8M16 9.2V10.8M9.2 16H10.8M4 9.2V10.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
@@ -148,7 +148,7 @@
 
             <div class="left-toolbar-body">
               <div id="annotationToolbar" class="tool-stack">
-                <button type="button" class="tool-icon-btn active" data-tool="pen" aria-pressed="true" data-i18n-title="tool.pen" title="Pen">
+                <button type="button" class="tool-icon-btn" data-tool="pen" aria-pressed="false" data-i18n-title="tool.pen" title="Pen">
                   <svg width="19" height="19" viewBox="0 0 20 20" fill="none" aria-hidden="true">
                     <path d="M13.6 3.4L16.6 6.4L7.4 15.6L3.6 16.4L4.4 12.6L13.6 3.4Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
                     <path d="M11.6 5.4L14.6 8.4" stroke="currentColor" stroke-width="1.6" />
@@ -291,7 +291,7 @@
                   <circle cx="10" cy="10.8" r="2.8" stroke="currentColor" stroke-width="1.6" />
                 </svg>
               </button>
-              <button id="fsSelectCopyButton" type="button" class="icon-ctrl-btn" data-tool="crop" aria-pressed="false" data-i18n-title="btn.selectCopyTitle" title="Select a region to crop and copy">
+              <button id="fsSelectCopyButton" type="button" class="icon-ctrl-btn active" data-tool="crop" data-tool-force="true" aria-pressed="true" data-i18n-title="btn.selectCopyTitle" title="Select a region to crop and copy">
                 <svg width="19" height="19" viewBox="0 0 20 20" fill="none" aria-hidden="true">
                   <path d="M4 7V5.2C4 4.5 4.5 4 5.2 4H7M13 4H14.8C15.5 4 16 4.5 16 5.2V7M16 13V14.8C16 15.5 15.5 16 14.8 16H13M7 16H5.2C4.5 16 4 15.5 4 14.8V13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
                   <path d="M9.2 4H10.8M16 9.2V10.8M9.2 16H10.8M4 9.2V10.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
@@ -366,7 +366,7 @@
               <span data-i18n="clean.annotate">Annotate</span>
             </button>
             <span class="pill-divider" aria-hidden="true"></span>
-            <button type="button" class="clean-mode-btn" id="cleanCropButton" data-tool="crop" aria-pressed="false">
+            <button type="button" class="clean-mode-btn active" id="cleanCropButton" data-tool="crop" data-tool-force="true" aria-pressed="true">
               <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
                 <path d="M4 7V5.2C4 4.5 4.5 4 5.2 4H7M13 4H14.8C15.5 4 16 4.5 16 5.2V7M16 13V14.8C16 15.5 15.5 16 14.8 16H13M7 16H5.2C4.5 16 4 15.5 4 14.8V13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
               </svg>

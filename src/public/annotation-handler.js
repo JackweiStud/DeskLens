@@ -8,7 +8,7 @@
   ];
 
   const state = {
-    currentTool: 'pen',       // 'pen' | 'rect' | 'circle' | 'eraser' | 'text' | 'crop' | 'pan' | null
+    currentTool: 'crop',       // 'pen' | 'rect' | 'circle' | 'eraser' | 'text' | 'crop' | 'pan' | null
     currentColor: '#111111',  // Initial black
     mruColors: root.DeskLensUiLogic
       ? root.DeskLensUiLogic.DEFAULT_MRU_COLORS.slice()
