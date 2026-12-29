@@ -1122,3 +1122,102 @@ test('intentional native cancellation handles an errored reader without an unhan
   assert.equal(rt.sandbox.CameraHandler.state.connectionStatus, 'idle');
   assert.deepEqual(stopCalls, [{ sessionId: 'abort-regression' }]);
 });
+
+test('shared recording controls follow modes, composite live ink and stop on camera change without copying video', async () => {
+  const posts = [];
+  const rt = createClientRuntime({ fetchImpl: async (url, opts) => {
+    if (opts?.method === 'POST') posts.push({ url, body: opts.body });
+    const data = url.endsWith('/finish') ? { kind: 'video', imagePath: 'clip.webm',
+      imageUrl: '/captures/clip.webm', meta: JSON.parse(opts.body) }
+      : { devices: [], id: 'session', next: 1 };
+    return { ok: true, json: async () => data };
+  } });
+  const w = rt.sandbox;
+  const el = w.UI.elements;
+  const make = w.document.createElement;
+  for (const name of ['recordControls', 'recordButton', 'recordLabel', 'recordTime', 'recordOptions',
+    'recordMic', 'recordPopover', 'micToggle', 'micStatus', 'fsSelectCopyButton', 'cleanCropButton', 'recentStrip', 'recentList']) {
+    el[name] = make('div');
+  }
+  for (const button of [el.selectCopyButton, el.fsSelectCopyButton, el.cleanCropButton]) {
+    button.after = item => { item.anchor = button; };
+  }
+  el.micToggle.focus = () => {};
+  let stopped = 0, copied = 0, clock = 0, encoded;
+  w.document.createElement = tag => {
+    const item = make(tag);
+    if (tag === 'canvas') item.captureStream = () => {
+      encoded = item;
+      return { getTracks: () => [{ stop() { stopped++; } }] };
+    };
+    return item;
+  };
+  Object.assign(w, {
+    innerWidth: 1280, innerHeight: 720, AbortSignal,
+    performance: { now: () => clock },
+    MediaRecorder: class {
+      static isTypeSupported() { return true; }
+      start() { this.state = 'recording'; }
+      stop() {
+        this.state = 'inactive';
+        this.ondataavailable({ data: new Blob(['final']) });
+        this.onstop();
+      }
+    },
+  });
+  w.DeskLensClipboard.copyImageSource = () => { copied++; };
+  for (const file of ['recent-handler.js', 'recording-handler.js']) {
+    vm.runInContext(fs.readFileSync(path.join(repoRoot, 'src/public', file), 'utf8'), w);
+  }
+  w.dispatchEvent(new w.Event('DOMContentLoaded'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(el.recordButton.disabled, true);
+  const camera = w.CameraHandler;
+  const source = make('canvas');
+  source.width = 1280;
+  source.height = 720;
+  camera.mountSyntheticSource(source);
+  assert.equal(el.recordButton.disabled, false);
+  el.recordOptions.dispatchEvent({ type: 'click' });
+  assert.equal(el.recordOptions.attributes['aria-expanded'], 'true');
+  assert.equal(el.micToggle.attributes['aria-checked'], 'false');
+  el.micToggle.dispatchEvent({ type: 'click' });
+  assert.equal(el.micToggle.attributes['aria-checked'], 'true');
+  el.micToggle.dispatchEvent({ type: 'click' });
+  w.AnnotationHandler.state.activeShape = { type: 'pen', points: [{ x: .3, y: .4 }] };
+  rt.drawCalls.length = 0;
+  el.recordButton.dispatchEvent({ type: 'click' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(el.recordControls.dataset.phase, 'recording');
+  assert.equal(el.recordPopover.hidden, true);
+  assert.equal(el.recordLabel.textContent, 'Stop recording');
+  assert.deepEqual([encoded.width, encoded.height], [1280, 720]);
+  assert.equal(rt.drawCalls[0].el, source);
+  assert.equal(rt.drawCalls[1].el.tagName, 'CANVAS');
+  assert.equal(rt.drawCalls[1].el, rt.drawCalls[3].el, 'reuses annotation layer');
+  w.DeskLensApp.enterFullscreenWorkMode();
+  assert.equal(el.recordControls.anchor, el.fsSelectCopyButton);
+  w.DeskLensApp.setCleanMode(true);
+  assert.equal(el.recordControls.anchor, el.cleanCropButton);
+  camera.rotate90();
+  clock = 27000;
+  w.I18n.setLanguage('zh');
+  assert.equal(el.recordTime.textContent, '00:27');
+  assert.equal(el.recordLabel.textContent, '停止录制');
+  camera.mountSyntheticSource(make('canvas'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stopped, 1);
+  assert.equal(posts.filter(p => p.url.endsWith('/finish')).length, 1);
+  assert.equal(el.recordControls.dataset.phase, 'idle');
+  assert.equal(el.recordLabel.textContent, '录制');
+  w.DeskLensApp.setCleanMode(false);
+  assert.equal(el.recordControls.anchor, el.selectCopyButton);
+  const thumb = el.recentStrip.children.at(-1).children[0];
+  assert.equal(thumb.className, 'video-thumb');
+  assert.equal(thumb.children.at(-1).textContent, '▶ 00:27');
+  assert.ok(thumb.children[0].src.startsWith('data:image/jpeg'));
+  thumb.dispatchEvent({ type: 'contextmenu' });
+  thumb.dispatchEvent({ type: 'click', stopPropagation() {} });
+  assert.equal(posts.at(-1).url, '/api/open-file');
+  assert.equal(copied, 0);
+});

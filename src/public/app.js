@@ -6,6 +6,7 @@
   let cleanIdleTimer = null;
 
   const POPOVER_MAP = {
+    record: () => UI.elements.recordPopover,
     device: () => UI.elements.devicePopover,
     quality: () => UI.elements.qualityPopover,
     history: () => UI.elements.historyPopover,
@@ -25,6 +26,7 @@
         root.RecentHandler.init();
       }
 
+      root.RecordingHandler?.init();
       bindEvents();
       setupDraggableToolbar(UI.elements.leftToolbar, UI.elements.leftToolbarDragHandle);
       setupDraggableToolbar(UI.elements.fullscreenToolbar, UI.elements.fullscreenToolbarDragHandle, {
@@ -80,6 +82,7 @@
   }
 
   function syncPopoverExpandedAttributes() {
+    UI.elements.recordOptions?.setAttribute('aria-expanded', String(openPopoverId === 'record'));
     if (UI.elements.deviceSelectorBtn) {
       UI.elements.deviceSelectorBtn.setAttribute('aria-expanded', String(openPopoverId === 'device'));
     }
@@ -130,6 +133,14 @@
     pop.style.top = `${clamped.top}px`;
   }
 
+  function positionRecordingOptions() {
+    const pop = UI.elements.recordPopover;
+    const rect = UI.elements.recordControls.getBoundingClientRect();
+    pop.style.left = Math.max(8, Math.min(innerWidth - pop.offsetWidth - 8, rect.right - pop.offsetWidth / 2)) + 'px';
+    pop.style.top = Math.max(8, rect.bottom + 8 + pop.offsetHeight <= innerHeight
+      ? rect.bottom + 8 : rect.top - pop.offsetHeight - 8) + 'px';
+  }
+
   function togglePopover(id) {
     if (openPopoverId === id) {
       closePopovers();
@@ -140,6 +151,10 @@
     if (!el) return;
     el.hidden = false;
     openPopoverId = id;
+    if (id === 'record') {
+      positionRecordingOptions();
+      UI.elements.micToggle.focus();
+    }
     if (id === 'colorPicker') {
       positionColorPickerPopover();
     }
@@ -149,6 +164,10 @@
   // Mode management (preserves annotations, quality, view transform, and crop selection!)
   function applyModeClasses() {
     document.body.dataset.mode = mode;
+    // Move the same controls with the active toolbar. Encoding continues independently.
+    const anchor = mode === 'fullscreen' ? UI.elements.fsSelectCopyButton
+      : mode === 'clean' ? UI.elements.cleanCropButton : UI.elements.selectCopyButton;
+    if (UI.elements.recordControls) anchor.after(UI.elements.recordControls);
     document.body.classList.toggle('fullscreen-work-mode', mode === 'fullscreen');
     document.body.classList.toggle('clean-mode', mode === 'clean');
     document.body.classList.toggle('clean-annotating', mode === 'clean' && cleanAnnotating);
@@ -230,7 +249,7 @@
     clearTimeout(cleanIdleTimer);
     cleanIdleTimer = setTimeout(() => {
       if (mode !== 'clean') return;
-      if (bar.matches(':hover') || bar.contains(document.activeElement)) return;
+      if (openPopoverId === 'record' || bar.matches(':hover') || bar.contains(document.activeElement)) return;
       bar.classList.add('is-idle-hidden');
     }, 2400);
   }
@@ -331,6 +350,7 @@
   function clampAllFloatingToolbars() {
     clampToolbarEl(UI.elements.leftToolbar);
     clampToolbarEl(UI.elements.fullscreenToolbar);
+    if (openPopoverId === 'record') positionRecordingOptions();
     if (openPopoverId === 'colorPicker') {
       positionColorPickerPopover();
     }
@@ -445,6 +465,8 @@
       });
     }
 
+    UI.elements.recordOptions?.addEventListener('click', () => togglePopover('record'));
+
     // Quality Reset (resets ONLY quality layer)
     if (UI.elements.qualityResetButton) {
       UI.elements.qualityResetButton.addEventListener('click', () => {
@@ -458,7 +480,8 @@
       const pop = POPOVER_MAP[openPopoverId] && POPOVER_MAP[openPopoverId]();
       if (pop && pop.contains(e.target)) return;
       if (
-        e.target.closest('#deviceSelectorBtn')
+        e.target.closest('#recordOptions')
+        || e.target.closest('#deviceSelectorBtn')
         || e.target.closest('#qualityButton')
         || e.target.closest('#fsQualityButton')
         || e.target.closest('#historyButton')
@@ -591,6 +614,7 @@
         if (keyAction === 'cancel-text-edit') {
           root.AnnotationHandler?.cancelTextEdit();
         } else if (keyAction === 'close-popover') {
+          if (openPopoverId === 'record') UI.elements.recordOptions.focus();
           closePopovers();
         } else if (keyAction === 'cancel-crop') {
           root.AnnotationHandler?.clearCropSelection();

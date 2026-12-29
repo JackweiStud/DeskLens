@@ -80,6 +80,14 @@
     return null;
   }
 
+  function formatDuration(ms) {
+    if (!Number.isFinite(ms)) return '--:--';
+    const seconds = Math.floor(ms / 1000);
+    const parts = [Math.floor(seconds / 60) % 60, seconds % 60];
+    if (seconds >= 3600) parts.unshift(Math.floor(seconds / 3600));
+    return parts.map(n => String(n).padStart(2, '0')).join(':');
+  }
+
   function nextCleanModeState(current, action) {
     if (action === 'enter-clean') return true;
     if (action === 'exit-clean') return false;
@@ -150,6 +158,7 @@
     selectActiveTool,
     resolveEscapeAction,
     resolveCleanModeKey,
+    formatDuration,
     nextCleanModeState,
     clampToolbarPosition,
     computeQualityControlSplit,

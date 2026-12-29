@@ -6,7 +6,7 @@ const {
   isInsideRoot,
   isValidDateDirName,
   lstatSafe,
-  parseCaptureImageFilename,
+  parseArchiveFilename,
   realpathSafe,
   resolveSafeCapturePath,
 } = require('./path-utils.cjs');
@@ -208,6 +208,12 @@ function resolveOutputDir(env = process.env, fallbackDir = DEFAULT_CAPTURES_DIR,
   return fallbackDir;
 }
 
+// Small JPEG previews live in the existing bounded JSON sidecar, never as archive entries.
+function safeThumbnail(value) {
+  return typeof value === 'string' && value.length <= 24576
+    && /^data:image\/jpeg;base64,\/9j\/[a-zA-Z0-9+/]+={0,2}$/.test(value) ? value : undefined;
+}
+
 /**
  * Sanitizes paired JSON metadata read from disk so untrusted JSON cannot inject paths,
  * huge strings, prototype keys, or arbitrary types.
@@ -228,6 +234,11 @@ function sanitizeUntrustedMeta(rawObj) {
   if (Number.isInteger(rawObj.height) && rawObj.height > 0 && rawObj.height <= 32768) {
     clean.height = rawObj.height;
   }
+
+  const thumbnail = safeThumbnail(rawObj.thumbnail);
+  if (thumbnail) clean.thumbnail = thumbnail;
+  if (Number.isSafeInteger(rawObj.durationMs) && rawObj.durationMs > 0) clean.durationMs = rawObj.durationMs;
+  if (typeof rawObj.microphone === 'boolean') clean.microphone = rawObj.microphone;
 
   if (rawObj.quality && typeof rawObj.quality === 'object' && !Array.isArray(rawObj.quality)) {
     const q = {};
@@ -315,7 +326,7 @@ function listCaptures(rootDir, { limit = 20, offset = 0 } = {}) {
     const dayItems = [];
     for (const entry of fileEntries) {
       if (entry.isSymbolicLink() || !entry.isFile()) continue;
-      const parsedName = parseCaptureImageFilename(entry.name);
+      const parsedName = parseArchiveFilename(entry.name);
       if (!parsedName) continue;
 
       const fullImagePath = path.join(dir.dirPath, entry.name);
@@ -338,6 +349,10 @@ function listCaptures(rootDir, { limit = 20, offset = 0 } = {}) {
     dayItems.sort((a, b) => {
       if (a.parsedName.timestampKey !== b.parsedName.timestampKey) {
         return b.parsedName.timestampKey.localeCompare(a.parsedName.timestampKey);
+      }
+      if (a.parsedName.extension === 'webm' || b.parsedName.extension === 'webm') {
+        return Math.trunc(b.stat.mtimeMs) - Math.trunc(a.stat.mtimeMs)
+          || b.fileName.localeCompare(a.fileName);
       }
       if (a.parsedName.sequence !== b.parsedName.sequence) {
         return b.parsedName.sequence - a.parsedName.sequence;
@@ -369,6 +384,7 @@ function listCaptures(rootDir, { limit = 20, offset = 0 } = {}) {
         : entry.stat.mtimeMs;
 
     return {
+      kind: entry.parsedName.extension === 'webm' ? 'video' : 'image',
       imagePath: relativeImagePath,
       relativeImagePath,
       url: `/captures/${relativeImagePath}`,
@@ -497,7 +513,7 @@ function createCaptureStore({ outputDir = resolveOutputDir(), now = () => new Da
     return currentOutputDir;
   }
 
-  async function saveCapture({ imageBuffer, mimeType, deviceLabel = 'Unknown Camera', width, height, quality = {}, subject = 'math', difficulty = 'none', notes = '' }) {
+  async function saveCapture({ imageBuffer, mimeType, thumbnail, deviceLabel = 'Unknown Camera', width, height, quality = {}, subject = 'math', difficulty = 'none', notes = '' }) {
     if (!Buffer.isBuffer(imageBuffer) || imageBuffer.length === 0) {
       throw new Error('imageBuffer must be a non-empty Buffer');
     }
@@ -534,6 +550,7 @@ function createCaptureStore({ outputDir = resolveOutputDir(), now = () => new Da
       device_label: deviceLabel,
       width,
       height,
+      thumbnail: safeThumbnail(thumbnail),
       stage: 'raw_scan',
       status: 'unprocessed',
       quality,
@@ -610,6 +627,7 @@ module.exports = {
   readLocalSettings,
   resolveConfigPath,
   resolveOutputDir,
+  safeThumbnail,
   sanitizeUntrustedMeta,
   validateWritableDirectory,
   writeLocalSettingsAtomic,

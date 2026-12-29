@@ -870,6 +870,7 @@
   }
 
   function start() {
+    root.RecordingHandler?.stop();
     const gen = bumpGeneration();
     const abortController = createAbortControllerSafe();
     activeAbortController = abortController;
@@ -1359,6 +1360,8 @@
   }
 
   function stop({ silent = false, preserveStatus = false, nextStatus = 'idle' } = {}) {
+    if (nextStatus === 'idle') root.RecordingHandler?.stop();
+    else root.RecordingHandler?.interrupt();
     if (!silent) UI.log(UI.t('log.stopping'));
     bumpGeneration();
 
@@ -1369,6 +1372,7 @@
 
   // Synchronous unload cleanup for pagehide / beforeunload / tab refresh-close
   function stopForUnload() {
+    root.RecordingHandler?.interrupt();
     if (!state.stream && !state.nativeSessionId && !state.currentDeviceType && !activeAbortController) {
       return;
     }
@@ -1378,6 +1382,7 @@
 
   // Test/verification helper: attach a synthetic image/canvas fixture without touching any physical camera
   function mountSyntheticSource(sourceEl, { width, height, label = 'Synthetic Grid Fixture' } = {}) {
+    root.RecordingHandler?.stop();
     bumpGeneration();
     teardownActiveSession({ silent: true, preserveStatus: true, nextStatus: 'idle' });
     state.currentDeviceType = 'synthetic';
@@ -1642,6 +1647,56 @@
   }
 
   // Generate WYSIWYG capture image using the exact same DeskLensGeometry transform (never includes UI)
+  function drawSource(ctx, src, plan, layer) {
+    const { sx, sy, sWidth, sHeight } = plan.sourceRect;
+    ctx.filter = getEffectiveSoftwareFilterString();
+    ctx.drawImage(src.element, sx, sy, sWidth, sHeight, 0, 0, sWidth, sHeight);
+    ctx.filter = 'none';
+
+    if (root.AnnotationHandler) {
+      root.AnnotationHandler.drawOnCapture(ctx, {
+        sourceWidth: src.width,
+        sourceHeight: src.height,
+        sourceRect: plan.sourceRect, layer,
+      });
+    }
+  }
+
+  function thumbnail(source) {
+    const scale = Math.min(1, 160 / Math.max(source.width, source.height));
+    const small = document.createElement('canvas');
+    small.width = Math.max(1, Math.round(source.width * scale));
+    small.height = Math.max(1, Math.round(source.height * scale));
+    small.getContext('2d').drawImage(source, 0, 0, small.width, small.height);
+    return small.toDataURL('image/jpeg', 0.68);
+  }
+
+  function createRecordingFrame() {
+    const canvas = document.createElement('canvas');
+    const layer = document.createElement('canvas');
+    const initial = getViewTransform();
+    canvas.width = initial.rotatedWidth;
+    canvas.height = initial.rotatedHeight;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    function draw() {
+      const src = getActiveSourceInfo();
+      if (!src.element || !src.width || !src.height) throw new Error(UI.t('error.cameraNotReady'));
+      // Follow the visible view without selection handles, chrome or transient crop state.
+      const plan = root.DeskLensGeometry.computeExportPlan(getViewTransform());
+      const scale = Math.min(canvas.width / plan.outputWidth, canvas.height / plan.outputHeight);
+      ctx.save();
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      ctx.scale(scale, scale);
+      ctx.rotate(plan.rotationDeg * Math.PI / 180);
+      ctx.translate(-plan.sourceRect.sWidth / 2, -plan.sourceRect.sHeight / 2);
+      drawSource(ctx, src, plan, layer);
+      ctx.restore();
+    }
+    return { canvas, draw };
+  }
+
   function generateCaptureFrame() {
     const src = getActiveSourceInfo();
     if (!src.element || src.width <= 0 || src.height <= 0) {
@@ -1651,24 +1706,14 @@
     const transform = getViewTransform();
     const cropBox = root.AnnotationHandler ? root.AnnotationHandler.state.cropBox : null;
     const plan = root.DeskLensGeometry.computeExportPlan(transform, { cropBox });
-    const { sx, sy, sWidth, sHeight } = plan.sourceRect;
+    const { sWidth, sHeight } = plan.sourceRect;
 
     const canvas = UI.elements.scratchCanvas;
     canvas.width = sWidth;
     canvas.height = sHeight;
     const ctx = canvas.getContext('2d');
 
-    ctx.filter = getEffectiveSoftwareFilterString();
-    ctx.drawImage(src.element, sx, sy, sWidth, sHeight, 0, 0, sWidth, sHeight);
-    ctx.filter = 'none';
-
-    if (root.AnnotationHandler) {
-      root.AnnotationHandler.drawOnCapture(ctx, {
-        sourceWidth: src.width,
-        sourceHeight: src.height,
-        sourceRect: plan.sourceRect,
-      });
-    }
+    drawSource(ctx, src, plan);
 
     let finalCanvas = canvas;
     if (plan.rotationDeg !== 0) {
@@ -1691,6 +1736,7 @@
     });
 
     return {
+      thumbnail: thumbnail(finalCanvas),
       imageData: finalCanvas.toDataURL('image/jpeg', 0.92),
       width: finalCanvas.width,
       height: finalCanvas.height,
@@ -1725,6 +1771,7 @@
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           imageData: frame.imageData,
+          thumbnail: frame.thumbnail,
           width: frame.width,
           height: frame.height,
           deviceLabel: state.currentDeviceLabel,
@@ -1824,6 +1871,8 @@
     stopForUnload,
     capture,
     generateCaptureFrame,
+    createRecordingFrame,
+    thumbnail,
     checkQualityLoop,
     updateResolutionSelectState,
     getViewTransform,

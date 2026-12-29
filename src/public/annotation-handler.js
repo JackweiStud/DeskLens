@@ -900,7 +900,8 @@
 
   // Composite annotations onto an export canvas covering sourceRect { sx, sy, sWidth, sHeight }
   function drawOnCapture(targetCtx, opts) {
-    if (state.shapes.length === 0) return;
+    const liveShape = opts?.layer && state.activeShape;
+    if (state.shapes.length === 0 && !liveShape) return;
 
     // Support both new unified opts object and legacy (targetCtx, w, h) signature
     let sw;
@@ -924,16 +925,19 @@
       sHeight = sh;
     }
 
-    const offscreen = document.createElement('canvas');
-    offscreen.width = sWidth;
-    offscreen.height = sHeight;
+    // Keep erasing isolated from camera pixels. The video path reuses one transparent layer.
+    const offscreen = opts?.layer || document.createElement('canvas');
+    if (offscreen.width !== sWidth) offscreen.width = sWidth;
+    if (offscreen.height !== sHeight) offscreen.height = sHeight;
     const offCtx = offscreen.getContext('2d');
+    offCtx.clearRect(0, 0, sWidth, sHeight);
 
     offCtx.save();
     offCtx.translate(-sx, -sy);
     for (const shape of state.shapes) {
       drawShapeInSourceSpace(offCtx, shape, sw, sh);
     }
+    if (liveShape) drawShapeInSourceSpace(offCtx, liveShape, sw, sh);
     offCtx.restore();
 
     targetCtx.drawImage(offscreen, 0, 0);

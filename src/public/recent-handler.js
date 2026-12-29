@@ -296,6 +296,7 @@
       const loaded = (data.items || []).map((it) => ({
         imagePath: it.relativeImagePath || it.imagePath,
         imageSrc: it.url,
+        kind: it.kind,
         dateDir: it.dateDir || String(it.relativeImagePath || it.imagePath || '').split('/')[0],
         capturedAt: it.capturedAt || (it.meta && it.meta.captured_at) || '',
         meta: it.meta || {},
@@ -378,7 +379,7 @@
 
   async function deleteCapture(entry) {
     const fileName = String(entry.imagePath || '').split('/').pop();
-    const confirmDelete = confirm(UI.t('recent.confirmDelete', { fileName }));
+    const confirmDelete = confirm(UI.t(entry.kind === 'video' ? 'record.delete' : 'recent.confirmDelete', { fileName }));
     if (!confirmDelete) return;
 
     try {
@@ -402,6 +403,35 @@
     }
   }
 
+  function makeThumbnail(entry) {
+    const video = entry.kind === 'video';
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.draggable = false;
+    img.alt = video ? '' : UI.t('recent.thumbAlt');
+    // Old screenshots have no preview sidecar. Only load visible originals in that case.
+    if (entry.meta.thumbnail || !video) img.src = entry.meta.thumbnail || entry.imageSrc;
+    if (!video) return img;
+
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'video-thumb';
+    const duration = root.DeskLensUiLogic.formatDuration(entry.meta.durationMs);
+    button.title = UI.t('record.open') + ' · ' + duration;
+    button.setAttribute('aria-label', button.title);
+    if (entry.meta.thumbnail) button.appendChild(img);
+    const badge = document.createElement('span');
+    badge.textContent = '▶ ' + duration;
+    button.appendChild(badge);
+    button.addEventListener('click', e => {
+      e.stopPropagation();
+      if (e.detail !== 2) openFileNatively(entry.imagePath);
+    });
+    button.addEventListener('dblclick', e => e.stopPropagation());
+    return button;
+  }
+
   function renderStrip() {
     const strip = UI.elements.recentStrip;
     if (!strip) return;
@@ -412,18 +442,18 @@
     latestThree.forEach((entry, index) => {
       const card = document.createElement('div');
       card.className = `recent-thumb-card${index === 0 ? ' is-latest' : ''}`;
+      card.dataset.imagePath = entry.imagePath;
+      if (entry.kind === 'video') {
+        card.appendChild(makeThumbnail(entry));
+        strip.appendChild(card);
+        return;
+      }
       card.tabIndex = 0;
       card.setAttribute('role', 'group');
       card.setAttribute('aria-label', `${formatCaptureTime(entry)} — ${UI.t('recent.thumbHint')}`);
       card.title = UI.t('recent.thumbHint');
-      card.dataset.imagePath = entry.imagePath;
       card.dataset.imageSrc = entry.imageSrc;
-
-      const img = document.createElement('img');
-      img.src = entry.imageSrc;
-      img.alt = UI.t('recent.thumbAlt');
-      img.loading = 'lazy';
-      img.draggable = false;
+      const img = makeThumbnail(entry);
 
       // Accessible clickable copy fallback button (visible on hover/focus)
       const copyFallbackBtn = document.createElement('button');
@@ -477,12 +507,9 @@
       const li = document.createElement('li');
       li.className = 'history-item';
       li.dataset.imagePath = entry.imagePath;
-      li.dataset.imageSrc = entry.imageSrc;
-
-      const thumb = document.createElement('img');
-      thumb.src = entry.imageSrc;
-      thumb.alt = UI.t('recent.thumbAlt');
-      thumb.loading = 'lazy';
+      const video = entry.kind === 'video';
+      if (!video) li.dataset.imageSrc = entry.imageSrc;
+      const thumb = makeThumbnail(entry);
 
       const info = document.createElement('div');
       info.className = 'history-item-info';
@@ -501,16 +528,23 @@
       const actions = document.createElement('div');
       actions.className = 'history-item-actions';
 
-      const copyBtn = document.createElement('button');
-      copyBtn.type = 'button';
-      copyBtn.className = 'icon-action-btn copy-image-btn';
-      copyBtn.title = UI.t('recent.copyImage');
-      copyBtn.setAttribute('aria-label', UI.t('recent.copyImage'));
-      copyBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 18 18" fill="none" aria-hidden="true"><rect x="6" y="6" width="9.5" height="9.5" rx="1.6" stroke="currentColor" stroke-width="1.6"/><path d="M12 6V4A1.5 1.5 0 0 0 10.5 2.5h-6A1.5 1.5 0 0 0 3 4v6A1.5 1.5 0 0 0 4.5 11.5H6" stroke="currentColor" stroke-width="1.6"/></svg>';
-      copyBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        copyCaptureImage(entry.imageSrc, entry.imagePath);
-      });
+      if (!video) {
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'icon-action-btn copy-image-btn';
+        copyBtn.title = UI.t('recent.copyImage');
+        copyBtn.setAttribute('aria-label', UI.t('recent.copyImage'));
+        copyBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 18 18" fill="none" aria-hidden="true"><rect x="6" y="6" width="9.5" height="9.5" rx="1.6" stroke="currentColor" stroke-width="1.6"/><path d="M12 6V4A1.5 1.5 0 0 0 10.5 2.5h-6A1.5 1.5 0 0 0 3 4v6A1.5 1.5 0 0 0 4.5 11.5H6" stroke="currentColor" stroke-width="1.6"/></svg>';
+        copyBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          copyCaptureImage(entry.imageSrc, entry.imagePath);
+        });
+        actions.appendChild(copyBtn);
+        li.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          copyCaptureImage(entry.imageSrc, entry.imagePath);
+        });
+      }
 
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
@@ -523,15 +557,9 @@
         deleteCapture(entry);
       });
 
-      actions.appendChild(copyBtn);
       actions.appendChild(delBtn);
 
       li.addEventListener('dblclick', () => openFileNatively(entry.imagePath));
-      li.addEventListener('contextmenu', (e) => {
-        e.preventDefault();
-        copyCaptureImage(entry.imageSrc, entry.imagePath);
-      });
-
       li.appendChild(thumb);
       li.appendChild(info);
       li.appendChild(actions);
@@ -552,6 +580,7 @@
     const entry = {
       imagePath,
       imageSrc: payload.imageUrl,
+      kind: payload.kind,
       dateDir: String(imagePath || '').split('/')[0],
       capturedAt: (payload.meta && payload.meta.captured_at) || new Date().toISOString(),
       meta: payload.meta || {},

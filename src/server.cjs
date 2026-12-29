@@ -17,6 +17,8 @@ const {
 const { isInsideRoot, lstatSafe, realpathSafe, resolveSafeCapturePath, safeJoin, toPosixRelative } = require('./path-utils.cjs');
 const { isAvfoundationSupported, openTarget } = require('./os-open.cjs');
 
+const { createRecordingStore } = require('./recording-store.cjs');
+
 const publicDir = path.join(__dirname, 'public');
 const port = Number(process.env.PORT || 8731);
 const NATIVE_PREVIEW_BOUNDARY = 'desklens-frame';
@@ -35,6 +37,7 @@ const contentTypes = {
   '.json': 'application/json; charset=utf-8',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.webm': 'video/webm',
   '.png': 'image/png',
 };
 
@@ -98,7 +101,7 @@ function parseHostHeader(hostHeader) {
   }
 }
 
-function validateLocalMutationRequest(req) {
+function validateLocalMutationRequest(req, { binary = false } = {}) {
   const hostInfo = parseHostHeader(req.headers && req.headers.host);
   if (!hostInfo) {
     return { ok: false, status: 403, error: 'Mutation requests are only allowed on loopback hosts.' };
@@ -147,6 +150,10 @@ function validateLocalMutationRequest(req) {
   }
 
   const contentType = req.headers && req.headers['content-type'];
+  if (binary) {
+    return contentType === 'application/octet-stream' ? { ok: true }
+      : { ok: false, status: 415, error: 'Expected binary recording data.' };
+  }
   if (typeof contentType !== 'string' || !/^application\/json(?:\s*;|$)/i.test(contentType.trim())) {
     return { ok: false, status: 415, error: 'Expected Content-Type: application/json.' };
   }
@@ -862,6 +869,8 @@ function createDeskLensApp({
     now,
   });
 
+  const recordings = createRecordingStore(appStore, now);
+
   function resolveCapturePath(filePath, { mustExist = true } = {}) {
     const resolved = appStore.resolveCapture(filePath, { mustExist });
     return resolved ? resolved.imagePath : null;
@@ -925,6 +934,29 @@ function createDeskLensApp({
     }
   }
 
+  async function handleRecording(req, res) {
+    const match = /^\/api\/recordings\/(?:start|([a-f0-9-]{36})\/(finish|abort|chunk\/(0|[1-9]\d{0,9})))$/.exec(req.url);
+    if (!match) return sendError(res, 400, 'Invalid recording request.');
+    const [, id, action, seq] = match;
+    const check = validateLocalMutationRequest(req, { binary: seq !== undefined });
+    if (!check.ok) return sendError(res, check.status, check.error);
+    if (req.headers.origin !== 'http://' + req.headers.host
+        || (req.socket && !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress))) {
+      return sendError(res, 403, 'Same-origin loopback required.');
+    }
+    try {
+      if (seq !== undefined) {
+        return sendJson(res, 200, await recordings.append(id, Number(seq), req));
+      }
+      const body = await readJsonObjectBody(req, 32 * 1024);
+      if (!id) return sendJson(res, 201, await recordings.start(body));
+      if (action === 'abort') return sendJson(res, 200, await recordings.abort(id));
+      sendJson(res, 200, await recordings.finish(id, body));
+    } catch (err) {
+      sendError(res, err.statusCode || 500, err.statusCode ? err.message : 'Recording storage failed.');
+    }
+  }
+
   async function handleCapture(req, res) {
     if (!requireLocalMutation(req, res)) return;
     try {
@@ -933,6 +965,7 @@ function createDeskLensApp({
       const result = await appStore.saveCapture({
         imageBuffer,
         mimeType,
+        thumbnail: body.thumbnail,
         deviceLabel: body.deviceLabel || 'Unknown Camera',
         width: Number(body.width),
         height: Number(body.height),
@@ -1197,6 +1230,11 @@ function createDeskLensApp({
       return;
     }
 
+    if (req.method === 'POST' && rawPathname.startsWith('/api/recordings/')) {
+      void handleRecording(req, res);
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/captures') {
       handleCapture(req, res);
       return;
@@ -1284,6 +1322,7 @@ function createDeskLensApp({
 
   const httpServer = http.createServer(requestHandler);
   httpServer.on('close', () => {
+    void recordings.close();
     previewManager.stopAll('server-close');
   });
 

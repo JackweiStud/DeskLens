@@ -1642,7 +1642,8 @@ body.fullscreen-work-mode .quality-popover {
 }
 
 /* Narrow Window Responsive Rules (900px split-screen & 899/900/901px boundary) */
-@media (max-width: 1040px) {
+@media (max-width: 1200px) {
+  .device-selector-pill { max-width: 220px; }
   .top-bar {
     padding: 0 10px;
     gap: 6px;
@@ -1684,10 +1685,7 @@ body.fullscreen-work-mode .quality-popover {
 }
 
 @media (max-width: 640px) {
-  .brand-name { display: none; }
-  .top-bar-center { gap: 4px; }
   .device-control-group { gap: 4px; }
-  .power-btn span { display: none; }
   .device-pill-label { max-width: 80px; }
   .recent-thumb-card:nth-child(n + 2) {
     display: none;
@@ -1697,7 +1695,8 @@ body.fullscreen-work-mode .quality-popover {
   }
 }
 
-@media (max-width: 480px) {
+@media (max-width: 580px) {
+  .clean-mode-btn span { display: none; }
   .top-bar {
     height: auto;
     flex: 0 0 auto;
@@ -1707,4 +1706,129 @@ body.fullscreen-work-mode .quality-popover {
   }
   .top-bar-center { grid-column: 1 / -1; grid-row: 2; flex-wrap: wrap; }
   .top-bar-right { grid-column: 2; grid-row: 1; }
+}
+
+/* One split button moves between the normal, fullscreen and presentation toolbars. */
+#recordControls {
+  display: inline-flex;
+  flex: none;
+  height: 36px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
+}
+#recordControls button, #micToggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  background: transparent;
+  border: 0;
+  font-weight: 500;
+  cursor: pointer;
+}
+#recordButton { padding: 0 10px; border-radius: 7px; }
+#recordButton:disabled { opacity: .55; cursor: default; }
+#recordOptions { padding: 0 6px; border-radius: 0 7px 7px 0; color: var(--text-secondary); }
+#recordOptions::before {
+  content: '';
+  height: 18px;
+  margin-left: -6px;
+  border-left: 1px solid var(--border-subtle);
+}
+#recordControls button:hover:not(:disabled), #recordOptions[aria-expanded="true"] {
+  background: rgba(15, 23, 42, .045);
+}
+.record-dot { width: 13px; height: 13px; border-radius: 50%; border: 1.8px solid #e11d35; }
+#recordControls[data-phase="recording"] {
+  color: #be1230;
+  border-color: #fecaca;
+  background: #fff4f4;
+}
+[data-phase="recording"] .record-dot { width: 9px; height: 9px; background: #ef3348; }
+#recordTime { font-weight: 600; font-variant-numeric: tabular-nums; }
+#recordMic:not(.muted) .mic-slash { display: none; }
+[data-phase="recording"] #recordLabel {
+  display: inline-flex;
+  gap: 7px;
+  align-items: center;
+  padding-left: 9px;
+  border-left: 1px solid #fecaca;
+  font-weight: 600;
+}
+[data-phase="recording"] #recordLabel::before {
+  content: '';
+  width: 9px;
+  height: 9px;
+  background: currentColor;
+  border-radius: 1px;
+}
+#recordPopover {
+  position: fixed;
+  width: min(250px, calc(100vw - 16px));
+  padding: 10px 14px;
+  font-size: 13px;
+}
+#recordPopover div { color: var(--text-secondary); font-size: 12px; line-height: 1.65; }
+#micToggle {
+  width: 100%;
+  padding: 10px 0;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+#micStatus { margin-left: auto; font-size: 12px; color: var(--text-secondary); }
+.mic-switch {
+  width: 32px;
+  padding: 3px;
+  border-radius: 10px;
+  background: #cbd0d9;
+}
+.mic-switch::before {
+  content: '';
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: white;
+}
+#micToggle[aria-checked="true"] .mic-switch { background: var(--accent-blue); }
+#micToggle[aria-checked="true"] .mic-switch::before { transform: translateX(12px); }
+body.is-recording .clean-mode-bar.is-idle-hidden {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateX(-50%);
+}
+.clean-mode-bar { max-width: calc(100% - 16px); overflow-x: auto; }
+.video-thumb {
+  display: block;
+  position: relative;
+  background: #374151;
+  border: 0;
+  padding: 0;
+  border-radius: 5px;
+  cursor: pointer;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+.video-thumb:focus-visible { outline-offset: -2px; }
+.history-item .video-thumb { width: 52px; height: 36px; flex: none; }
+.video-thumb span {
+  position: absolute;
+  inset: auto 0 0;
+  background: rgba(17,24,39,.88);
+  color: white;
+  font-size: 10px;
+  line-height: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.toast-success .toast-icon { color: #4ade80; }
+@media (max-width: 760px) {
+  [data-phase="recording"] #recordLabel, [data-phase="idle"] #recordLabel { font-size: 0; }
+  #recordButton { gap: 4px; padding: 0 7px; }
+  .top-bar-center { gap: 4px; }
+  .brand-name, .power-btn span { display: none; }
+  .device-selector-pill { max-width: 170px; }
+  .clean-mode-btn { padding: 0 6px; }
 }

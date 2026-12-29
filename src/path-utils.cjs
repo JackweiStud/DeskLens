@@ -3,6 +3,7 @@ const path = require('node:path');
 
 const DATE_DIR_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const CAPTURE_IMAGE_NAME_RE = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-([a-z0-9-]+)-(\d{3,})\.(jpg|jpeg|png)$/i;
+const RECORDING_NAME_RE = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-(recording-[a-f0-9]{32})-(\d{3})\.(webm)$/;
 const CAPTURE_META_NAME_RE = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-([a-z0-9-]+)-(\d{3,})\.json$/i;
 
 function isInsideRoot(resolvedRoot, candidate) {
@@ -59,7 +60,10 @@ function isValidDateDirName(name) {
 
 function parseCaptureImageFilename(name) {
   if (typeof name !== 'string') return null;
-  const match = CAPTURE_IMAGE_NAME_RE.exec(name);
+  return parseArchiveMatch(CAPTURE_IMAGE_NAME_RE.exec(name));
+}
+
+function parseArchiveMatch(match) {
   if (!match) return null;
   const year = Number(match[1]);
   const month = Number(match[2]);
@@ -95,6 +99,11 @@ function parseCaptureImageFilename(name) {
     extension: match[9].toLowerCase(),
     localTimeMs: dateObj.getTime(),
   };
+}
+
+function parseArchiveFilename(name) {
+  if (typeof name !== 'string') return null;
+  return parseArchiveMatch(CAPTURE_IMAGE_NAME_RE.exec(name) || RECORDING_NAME_RE.exec(name));
 }
 
 function isExpectedCaptureImageName(name) {
@@ -140,6 +149,7 @@ function resolveSafeCapturePath(rootDir, requestPath, { mustExist = true } = {})
   if (decoded.includes('\0')) return null;
   decoded = decoded.replace(/\\/g, '/');
 
+  if (decoded.split('/').includes('..')) return null;
   const resolvedRoot = path.resolve(rootDir);
   const realRoot = realpathSafe(rootDir);
   const effectiveRoot = realRoot || resolvedRoot;
@@ -166,7 +176,7 @@ function resolveSafeCapturePath(rootDir, requestPath, { mustExist = true } = {})
 
   const [dateDir, fileName] = segments;
   if (!isValidDateDirName(dateDir)) return null;
-  if (!isExpectedCaptureImageName(fileName)) return null;
+  if (!parseArchiveFilename(fileName)) return null;
 
   if (!realRoot) {
     if (mustExist) return null;
@@ -251,6 +261,7 @@ module.exports = {
   toPosixRelative,
   isValidDateDirName,
   parseCaptureImageFilename,
+  parseArchiveFilename,
   isExpectedCaptureImageName,
   isExpectedCaptureMetaName,
   realpathSafe,

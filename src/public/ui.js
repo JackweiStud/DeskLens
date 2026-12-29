@@ -21,6 +21,15 @@
     // Top bar actions
     captureButton: document.getElementById('captureButton'),
     selectCopyButton: document.getElementById('selectCopyButton'),
+    recordControls: document.getElementById('recordControls'),
+    recordButton: document.getElementById('recordButton'),
+    recordLabel: document.getElementById('recordLabel'),
+    recordOptions: document.getElementById('recordOptions'),
+    recordTime: document.getElementById('recordTime'),
+    recordMic: document.getElementById('recordMic'),
+    recordPopover: document.getElementById('recordPopover'),
+    micToggle: document.getElementById('micToggle'),
+    micStatus: document.getElementById('micStatus'),
     cleanModeButton: document.getElementById('cleanModeButton'),
     settingsButton: document.getElementById('settingsButton'),
 
