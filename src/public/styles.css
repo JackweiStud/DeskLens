@@ -158,6 +158,11 @@ textarea:focus-visible,
   background: #fcfcfd;
 }
 
+.device-selector-pill.is-locked {
+  opacity: 0.72;
+  cursor: not-allowed;
+}
+
 .device-pill-icon {
   color: var(--text-secondary);
   flex-shrink: 0;
@@ -888,6 +893,20 @@ body.clean-mode.clean-annotating .left-toolbar {
   background: var(--accent-soft);
   color: var(--accent-blue);
   font-weight: 600;
+}
+
+.device-option-display {
+  margin-top: 4px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 0 0 8px 8px;
+}
+
+.device-option-display:first-child {
+  margin-top: 0;
+  padding-top: 8px;
+  border-top: 0;
+  border-radius: 8px;
 }
 
 .device-option-name {

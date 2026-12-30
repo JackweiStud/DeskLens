@@ -412,7 +412,10 @@
           UI.log(UI.t('log.deviceChanged'));
           await root.CameraHandler.start();
         } else {
-          UI.setStatus(UI.t('status.deviceSelected'), 'normal');
+          const selectedOpt = UI.elements.deviceSelect.selectedOptions?.[0];
+          const isDisplay = selectedOpt?.dataset?.type === 'display'
+            || selectedOpt?.value === root.CameraHandler.DISPLAY_OPTION_VALUE;
+          UI.setStatus(UI.t(isDisplay ? 'status.displaySelected' : 'status.deviceSelected'), 'normal');
         }
       });
     }
@@ -430,6 +433,11 @@
     if (UI.elements.deviceSelectorBtn) {
       UI.elements.deviceSelectorBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        if (root.CameraHandler?.isSourceSwitchLocked?.()) {
+          closePopovers();
+          UI.showToast(UI.t('record.lockSource'), 'error');
+          return;
+        }
         togglePopover('device');
         if (openPopoverId === 'device') root.CameraHandler?.detectDevices({ silent: true });
       });

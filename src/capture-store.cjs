@@ -14,7 +14,7 @@ const {
 const DEFAULT_CONFIG_PATH = path.resolve(__dirname, '..', '.desklens', 'settings.json');
 const DEFAULT_CAPTURES_DIR = path.resolve(__dirname, '..', 'captures');
 const MAX_META_BYTES = 64 * 1024;
-const ALLOWED_META_STRINGS = ['captured_at', 'source', 'device_label', 'stage', 'status', 'subject', 'difficulty', 'notes'];
+const ALLOWED_META_STRINGS = ['captured_at', 'source', 'source_type', 'display_surface', 'device_label', 'stage', 'status', 'subject', 'difficulty', 'notes'];
 
 function pad(number, length = 2) {
   return String(number).padStart(length, '0');
@@ -50,7 +50,13 @@ function formatLocalIso(date) {
   return `${parts.year}-${pad(parts.month)}-${pad(parts.day)}T${pad(parts.hour)}:${pad(parts.minute)}:${pad(parts.second)}${offset}`;
 }
 
-function sourceSlug(deviceLabel) {
+function sourceSlug(deviceLabel, quality = null) {
+  if (quality && quality.capture_mode === 'display-media') {
+    if (quality.display_surface === 'monitor') return 'screen';
+    if (quality.display_surface === 'window') return 'window';
+    if (quality.display_surface === 'browser') return 'browser-tab';
+    return 'screen-window';
+  }
   if (/usb\s*camera/i.test(deviceLabel || '')) return 'usb-camera';
   if (/iphone/i.test(deviceLabel || '')) return 'iphone-camera';
   return 'camera';
@@ -248,6 +254,9 @@ function sanitizeUntrustedMeta(rawObj) {
     }
     if (typeof rawObj.quality.capture_mode === 'string') {
       q.capture_mode = rawObj.quality.capture_mode.slice(0, 64);
+    }
+    if (typeof rawObj.quality.display_surface === 'string') {
+      q.display_surface = rawObj.quality.display_surface.slice(0, 32);
     }
     if (typeof rawObj.quality.is_cropped === 'boolean') {
       q.is_cropped = rawObj.quality.is_cropped;
@@ -525,7 +534,7 @@ function createCaptureStore({ outputDir = resolveOutputDir(), now = () => new Da
     const capturedAt = now();
     const dateDir = formatDateDir(capturedAt);
     const timestamp = formatTimestamp(capturedAt);
-    const slug = sourceSlug(deviceLabel);
+    const slug = sourceSlug(deviceLabel, quality);
     const extension = extensionFromMime(mimeType);
     fs.mkdirSync(rootDir, { recursive: true });
     const targetDir = path.join(rootDir, dateDir);

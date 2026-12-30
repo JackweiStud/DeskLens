@@ -5,13 +5,15 @@
   const ZOOM_STEP = 0.25;
   const NATIVE_POLL_FALLBACK_INTERVAL_MS = 66;
   const MAX_MULTIPART_BUFFER_BYTES = 8 * 1024 * 1024;
+  const DISPLAY_OPTION_VALUE = 'display:screen';
 
   const state = {
     stream: null,
     activeTrack: null,
-    currentDeviceType: null,      // 'webrtc' | 'native' | 'synthetic' | null
+    currentDeviceType: null,      // 'webrtc' | 'native' | 'display' | 'synthetic' | null
     currentDeviceId: '',
     currentDeviceLabel: '',
+    displaySurface: '',           // 'monitor' | 'window' | 'browser' | 'unknown' | ''
     connectionStatus: 'idle',     // 'idle' | 'connecting' | 'live' | 'disconnected' | 'error'
     firstFrameReady: false,
 
@@ -61,6 +63,73 @@
   let activeAbortController = null;
   let activeTrackCleanup = null;
   let pendingNativeFrame = null;
+  let activeChoice = null;
+  let displayRequestSeq = 0;
+  let activeDisplayRequest = null;
+
+  function supportsDisplayMedia() {
+    return typeof navigator !== 'undefined'
+      && Boolean(navigator.mediaDevices)
+      && typeof navigator.mediaDevices.getDisplayMedia === 'function';
+  }
+
+  function buildDisplayMediaOptions() {
+    return {
+      video: {
+        displaySurface: 'window',
+      },
+      audio: false,
+      selfBrowserSurface: 'exclude',
+      preferCurrentTab: false,
+      monitorTypeSurfaces: 'include',
+    };
+  }
+
+  function normalizeDisplaySurface(rawSurface) {
+    const value = String(rawSurface || '').toLowerCase();
+    if (value === 'monitor') return 'monitor';
+    if (value === 'window' || value === 'application') return 'window';
+    if (value === 'browser') return 'browser';
+    return 'unknown';
+  }
+
+  function getDisplaySurfaceLabel(surface) {
+    if (surface === 'monitor') return UI.t('device.screenType.monitor');
+    if (surface === 'window') return UI.t('device.screenType.window');
+    if (surface === 'browser') return UI.t('device.screenType.browser');
+    return UI.t('device.screenWindow');
+  }
+
+  function getDisplayMetadataLabel(surface) {
+    if (surface === 'monitor') return 'Screen';
+    if (surface === 'window') return 'Window';
+    if (surface === 'browser') return 'Browser Tab';
+    return 'Screen / Window';
+  }
+
+  function getMetadataDeviceLabel() {
+    if (state.currentDeviceType === 'display') {
+      return getDisplayMetadataLabel(state.displaySurface);
+    }
+    return state.currentDeviceLabel;
+  }
+
+  function isSourceSwitchLocked() {
+    return Boolean(
+      root.RecordingHandler
+      && typeof root.RecordingHandler.isActive === 'function'
+      && root.RecordingHandler.isActive()
+    );
+  }
+
+  function cancelPendingDisplayRequest() {
+    const pending = activeDisplayRequest;
+    activeDisplayRequest = null;
+    displayRequestSeq += 1;
+    if (pending?.abortController) {
+      try { pending.abortController.abort(); } catch (_) {}
+    }
+  }
 
   function makeAbortError() {
     const err = new Error('Operation aborted');
@@ -100,8 +169,11 @@
     };
   }
 
-  function bumpGeneration() {
+  function bumpGeneration({ keepDisplayRequest = false } = {}) {
     activeScan?.abort();
+    if (!keepDisplayRequest) {
+      cancelPendingDisplayRequest();
+    }
     const prevAbort = activeAbortController;
     activeAbortController = null;
     state.sessionGeneration += 1;
@@ -424,7 +496,9 @@
     options.forEach((opt) => {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'device-option-item';
+      btn.className = opt.dataset.type === 'display'
+        ? 'device-option-item device-option-display'
+        : 'device-option-item';
       const isSelected = opt.value === select.value;
       btn.classList.toggle('selected', isSelected);
       btn.setAttribute('role', 'option');
@@ -435,7 +509,9 @@
 
       const nameSpan = document.createElement('span');
       nameSpan.className = 'device-option-name';
-      nameSpan.textContent = opt.dataset.label || opt.textContent;
+      nameSpan.textContent = opt.dataset.type === 'display'
+        ? UI.t('device.screenWindow')
+        : (opt.dataset.label || opt.textContent);
 
       const metaSpan = document.createElement('span');
       metaSpan.className = 'device-option-badge';
@@ -446,6 +522,13 @@
 
       btn.addEventListener('click', () => {
         if (!Array.from(select.options).includes(opt)) return;
+        if (isSourceSwitchLocked()) {
+          if (typeof root.DeskLensApp?.closePopovers === 'function') {
+            root.DeskLensApp.closePopovers();
+          }
+          UI.showToast(UI.t('record.lockSource'), 'error');
+          return;
+        }
         select.value = opt.value;
         select.dispatchEvent(new Event('change'));
         if (typeof root.DeskLensApp?.closePopovers === 'function') {
@@ -473,7 +556,7 @@
       const h = el.naturalHeight || el.videoHeight || el.height || state.sourceHeight || 0;
       return { element: el, width: w, height: h };
     }
-    if (state.currentDeviceType === 'webrtc' && UI.elements.preview) {
+    if ((state.currentDeviceType === 'webrtc' || state.currentDeviceType === 'display') && UI.elements.preview) {
       const el = UI.elements.preview;
       const w = el.videoWidth || state.sourceWidth || 0;
       const h = el.videoHeight || state.sourceHeight || 0;
@@ -657,19 +740,58 @@
     }
     browser.forEach((d, i) => add(d, i, 'webrtc'));
     native.forEach((d, i) => add(d, i, 'native'));
+    if (supportsDisplayMedia()) {
+      const opt = document.createElement('option');
+      opt.value = DISPLAY_OPTION_VALUE;
+      opt.dataset.type = 'display';
+      opt.dataset.browserId = '';
+      opt.dataset.label = UI.t('device.screenWindow');
+      opt.dataset.key = DISPLAY_OPTION_VALUE;
+      opt.textContent = opt.dataset.label;
+      options.push(opt);
+    }
     return options;
   }
 
-  function matchesChoice(opt) {
-    if (choice.browserId && opt.dataset.browserId) return choice.browserId === opt.dataset.browserId;
-    return choice.key === opt.dataset.key;
+  function matchesChoice(opt, target = choice) {
+    if (!target || !opt?.dataset) return false;
+    if (target.browserId && opt.dataset.browserId) return target.browserId === opt.dataset.browserId;
+    return target.key === opt.dataset.key;
+  }
+
+  function restoreSelectToChoice(targetChoice) {
+    const select = UI.elements.deviceSelect;
+    choice = targetChoice ? { ...targetChoice } : null;
+    if (select) {
+      const options = Array.from(select.options);
+      select.selectedIndex = choice
+        ? options.findIndex((opt) => matchesChoice(opt, choice))
+        : -1;
+    }
+    updateResolutionSelectState();
+    syncCameraUiChrome();
   }
 
   function selectSource() {
-    const opt = UI.elements.deviceSelect.selectedOptions[0];
+    const opt = UI.elements.deviceSelect?.selectedOptions?.[0];
     if (!opt?.value) return false;
+    if (isSourceSwitchLocked()) {
+      restoreSelectToChoice(activeChoice);
+      UI.showToast(UI.t('record.lockSource'), 'error');
+      return false;
+    }
+    const isDisplay = opt.dataset.type === 'display' || opt.value === DISPLAY_OPTION_VALUE;
+    const isActiveSession = Boolean(state.currentDeviceType || state.connectionStatus === 'connecting');
+    if (isDisplay && isActiveSession) {
+      // Switching to Screen/Window while another source is live keeps current UI/choice intact
+      // until getDisplayMedia succeeds; cancellation restores the active source seamlessly.
+      return true;
+    }
     const unchanged = choice && matchesChoice(opt);
-    choice = opt.dataset;
+    if (!isDisplay) {
+      cancelPendingDisplayRequest();
+    }
+    choice = { ...opt.dataset };
     updateResolutionSelectState();
     syncCameraUiChrome();
     return !unchanged || !state.currentDeviceType;
@@ -748,12 +870,18 @@
         select.innerHTML = '';
         options.forEach(opt => select.appendChild(opt));
         select.selectedIndex = choice
-          ? options.findIndex(matchesChoice)
+          ? options.findIndex((opt) => matchesChoice(opt, choice))
           : options.length ? pickPreferredCameraIndex(options) : -1;
 
         if (state.connectionStatus === 'idle') {
-          if (!select.value) UI.setStatus(UI.t(choice ? 'status.missingCamera' : 'status.noDevices'), 'warn');
-          else if (browserDevices.some(d => !d.label) && !choice) UI.setStatus(UI.t('status.unauthorized'));
+          if (!select.value) {
+            const emptyKey = choice
+              ? 'status.missingCamera'
+              : supportsDisplayMedia()
+                ? 'status.noDevicesOrDisplay'
+                : 'status.noDevices';
+            UI.setStatus(UI.t(emptyKey), 'warn');
+          } else if (browserDevices.some(d => !d.label) && !choice) UI.setStatus(UI.t('status.unauthorized'));
           else UI.setStatus(UI.t('status.ready'));
         }
       }
@@ -795,17 +923,22 @@
       UI.elements.resolutionMode.title = '';
       return;
     }
-    const isNative = (state.currentDeviceType || selectedOption.dataset.type) === 'native';
-    UI.elements.resolutionMode.disabled = isNative;
+    const effectiveType = state.currentDeviceType || selectedOption?.dataset?.type;
+    const isNative = effectiveType === 'native';
+    const isDisplay = effectiveType === 'display';
+    UI.elements.resolutionMode.disabled = isNative || isDisplay;
     UI.elements.resolutionMode.title = isNative
       ? UI.t('settings.resolutionNativeLocked')
-      : '';
+      : isDisplay
+        ? UI.t('settings.resolutionDisplayLocked')
+        : '';
   }
 
   function pickPreferredCameraIndex(options) {
-    let bestIndex = 0;
+    let bestIndex = -1;
     let bestScore = Infinity;
     for (let i = 0; i < options.length; i++) {
+      if (options[i].dataset?.type === 'display' || options[i].value === DISPLAY_OPTION_VALUE) continue;
       const text = options[i].textContent || '';
       let score = 99;
       if (isDesk(text)) score = -1;
@@ -869,7 +1002,226 @@
     }
   }
 
+  function describeDisplayFailure(err) {
+    const name = String(err?.name || '');
+    const msg = String(err?.message || '');
+    if (name === 'AbortError') {
+      return UI.t('status.displayCancelled');
+    }
+    if (name === 'NotAllowedError') {
+      if (/denied/i.test(msg) && !/cancel|dismiss|abort/i.test(msg)) {
+        return UI.t('status.displayDenied');
+      }
+      return UI.t('status.displayCancelled');
+    }
+    if (name === 'NotSupportedError' || name === 'TypeError') {
+      return UI.t('status.displayUnsupported');
+    }
+    return UI.t('status.displayFailed', { message: msg || name || 'Unknown error' });
+  }
+
+  function handleDisplayFailure(message, { hadActiveSource = false } = {}) {
+    if (hadActiveSource && state.currentDeviceType) {
+      restoreSelectToChoice(activeChoice);
+      UI.log(message, 'warn');
+      UI.showToast(message, 'error');
+      return;
+    }
+    setConnectionStatus('idle', { firstFrameReady: false });
+    UI.setStatus(message, 'warn');
+    UI.showToast(message, 'error');
+    syncCameraUiChrome();
+  }
+
+  function startDisplaySource() {
+    const hadActiveSource = Boolean(state.currentDeviceType);
+    if (!supportsDisplayMedia()) {
+      handleDisplayFailure(UI.t('status.displayUnsupported'), { hadActiveSource });
+      return Promise.resolve();
+    }
+
+    // Cancel any previous pending display picker request without disrupting an active live source.
+    cancelPendingDisplayRequest();
+    const reqId = displayRequestSeq;
+    const reqAbort = createAbortControllerSafe();
+    activeDisplayRequest = { id: reqId, abortController: reqAbort };
+
+    // Must be called synchronously inside the user gesture stack with audio: false.
+    let rawDisplayPromise;
+    try {
+      rawDisplayPromise = navigator.mediaDevices.getDisplayMedia(buildDisplayMediaOptions());
+    } catch (err) {
+      if (activeDisplayRequest?.id === reqId) activeDisplayRequest = null;
+      handleDisplayFailure(describeDisplayFailure(err), { hadActiveSource });
+      return Promise.resolve();
+    }
+
+    return raceWithAbort(
+      Promise.resolve(rawDisplayPromise),
+      reqAbort.signal,
+      (lateStream) => stopMediaStreamTracks(lateStream)
+    ).then((stream) => {
+      if (activeDisplayRequest?.id === reqId) activeDisplayRequest = null;
+      if (reqId !== displayRequestSeq || reqAbort.signal.aborted || isSourceSwitchLocked()) {
+        stopMediaStreamTracks(stream);
+        return;
+      }
+
+      const tracks = typeof stream?.getVideoTracks === 'function' ? stream.getVideoTracks() : [];
+      const [track] = tracks;
+      if (!track || track.readyState === 'ended') {
+        stopMediaStreamTracks(stream);
+        handleDisplayFailure(UI.t('status.displayFailed', { message: 'No video track available' }), {
+          hadActiveSource: Boolean(state.currentDeviceType),
+        });
+        return;
+      }
+
+      return enqueueTransition(async () => {
+        if (reqId !== displayRequestSeq || reqAbort.signal.aborted || isSourceSwitchLocked()) {
+          stopMediaStreamTracks(stream);
+          return;
+        }
+
+        const gen = bumpGeneration({ keepDisplayRequest: true });
+        const sessionAbort = createAbortControllerSafe();
+        activeAbortController = sessionAbort;
+
+        teardownActiveSession({ silent: true, preserveStatus: true, nextStatus: 'connecting' });
+        if (gen !== state.sessionGeneration || sessionAbort.signal.aborted) {
+          stopMediaStreamTracks(stream);
+          return;
+        }
+
+        const settings = typeof track.getSettings === 'function' ? (track.getSettings() || {}) : {};
+        const surface = normalizeDisplaySurface(settings.displaySurface);
+        const surfaceLabel = getDisplaySurfaceLabel(surface);
+
+        state.stream = stream;
+        state.activeTrack = track;
+        state.currentDeviceType = 'display';
+        state.currentDeviceId = DISPLAY_OPTION_VALUE;
+        state.displaySurface = surface;
+        state.currentDeviceLabel = surfaceLabel;
+        choice = {
+          type: 'display',
+          key: DISPLAY_OPTION_VALUE,
+          browserId: '',
+          label: UI.t('device.screenWindow'),
+        };
+        activeChoice = { ...choice };
+
+        if (UI.elements.deviceSelect) {
+          const displayIdx = Array.from(UI.elements.deviceSelect.options)
+            .findIndex((o) => o.value === DISPLAY_OPTION_VALUE || o.dataset?.type === 'display');
+          if (displayIdx >= 0) UI.elements.deviceSelect.selectedIndex = displayIdx;
+        }
+
+        updateResolutionSelectState();
+        setConnectionStatus('connecting', { firstFrameReady: false });
+        UI.setStatus(UI.t('status.displayConnecting', { label: surfaceLabel }));
+        UI.log(`Display source: ${surface}`);
+
+        frameTimer = setTimeout(() => {
+          if (gen === state.sessionGeneration && state.connectionStatus === 'connecting') {
+            handleSessionError(UI.t('status.noFrame', { label: state.currentDeviceLabel }), gen);
+          }
+        }, 15000);
+
+        const onDisplayEnded = () => {
+          if (gen !== state.sessionGeneration || state.activeTrack !== track) return;
+          if (!state.firstFrameReady) {
+            handleSessionError(UI.t('status.noFrame', { label: state.currentDeviceLabel }), gen);
+            return;
+          }
+          // Browser/OS Stop Sharing: gracefully finish & save active recording instead of aborting.
+          root.RecordingHandler?.stop();
+          const stoppedMessage = UI.t('status.displayStopped');
+          UI.setStatus(stoppedMessage, 'normal');
+          stop({ silent: true, preserveStatus: true, nextStatus: 'idle' });
+        };
+
+        if (typeof track.addEventListener === 'function') {
+          track.addEventListener('ended', onDisplayEnded);
+          activeTrackCleanup = () => {
+            if (typeof track.removeEventListener === 'function') {
+              track.removeEventListener('ended', onDisplayEnded);
+            }
+          };
+        }
+
+        UI.elements.preview.srcObject = stream;
+        UI.elements.preview.hidden = false;
+        UI.elements.nativePreview.hidden = true;
+        if (typeof UI.elements.preview.play === 'function') {
+          try {
+            const p = UI.elements.preview.play();
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+          } catch (_) {}
+        }
+
+        const onFirstFrame = () => {
+          if (gen !== state.sessionGeneration || state.activeTrack !== track || state.firstFrameReady) return;
+          const w = UI.elements.preview.videoWidth || 0;
+          const h = UI.elements.preview.videoHeight || 0;
+          if (w <= 0 || h <= 0) return;
+
+          state.sourceWidth = w;
+          state.sourceHeight = h;
+          updateActualResolution();
+          // Display sources use software quality adjustments only (never hardware camera controls).
+          renderAdjustmentPanels(null);
+          setConnectionStatus('live', { firstFrameReady: true });
+          applyViewTransform();
+          UI.setStatus(UI.t('status.displayStarted', { label: state.currentDeviceLabel }), 'ok');
+        };
+
+        UI.elements.preview.onloadeddata = onFirstFrame;
+        UI.elements.preview.onresize = () => {
+          if (gen !== state.sessionGeneration || state.activeTrack !== track) return;
+          if (!state.firstFrameReady) {
+            onFirstFrame();
+            return;
+          }
+          const nextW = UI.elements.preview.videoWidth || 0;
+          const nextH = UI.elements.preview.videoHeight || 0;
+          if (nextW > 0 && nextH > 0) {
+            state.sourceWidth = nextW;
+            state.sourceHeight = nextH;
+          }
+          updateActualResolution();
+          applyViewTransform();
+        };
+        UI.elements.preview.onerror = () => {
+          if (gen !== state.sessionGeneration || state.activeTrack !== track) return;
+          handleSessionError(UI.t('status.noFrame', { label: state.currentDeviceLabel }), gen);
+        };
+        if (UI.elements.preview.readyState >= 2 && UI.elements.preview.videoWidth > 0) {
+          onFirstFrame();
+        }
+      });
+    }, (err) => {
+      if (activeDisplayRequest?.id === reqId) activeDisplayRequest = null;
+      if (reqId !== displayRequestSeq || reqAbort.signal.aborted) return;
+      handleDisplayFailure(describeDisplayFailure(err), {
+        hadActiveSource: Boolean(state.currentDeviceType),
+      });
+    });
+  }
+
   function start() {
+    if (isSourceSwitchLocked()) {
+      restoreSelectToChoice(activeChoice);
+      UI.showToast(UI.t('record.lockSource'), 'error');
+      return Promise.resolve();
+    }
+
+    const select = UI.elements.deviceSelect;
+    const initial = select?.selectedOptions?.[0];
+    if (initial && (initial.value === DISPLAY_OPTION_VALUE || initial.dataset?.type === 'display')) {
+      return startDisplaySource();
+    }
+
     root.RecordingHandler?.stop();
     const gen = bumpGeneration();
     const abortController = createAbortControllerSafe();
@@ -880,24 +1232,36 @@
       teardownActiveSession({ silent: true, preserveStatus: true, nextStatus: 'idle' });
       if (gen !== state.sessionGeneration) return;
 
-      const select = UI.elements.deviceSelect;
-      const initial = select?.selectedOptions[0];
+      const currentSelect = UI.elements.deviceSelect;
+      const currentInitial = currentSelect?.selectedOptions?.[0];
       // Resolve the transport and current index again immediately before opening.
-      if (!initial?.value || initial.dataset.key) {
+      if (!currentInitial?.value || currentInitial.dataset.key) {
         setConnectionStatus('connecting');
         await runScan({ silent: true, starting: true }, abortController.signal);
         if (gen !== state.sessionGeneration) return;
       }
-      const selectedOption = select?.selectedOptions[0];
+      const selectedOption = currentSelect?.selectedOptions?.[0];
       if (!selectedOption?.value) {
         setConnectionStatus('idle');
-        const message = UI.t(choice ? 'status.missingCamera' : 'status.noDevices');
+        const message = UI.t(
+          choice
+            ? 'status.missingCamera'
+            : supportsDisplayMedia()
+              ? 'status.noDevicesOrDisplay'
+              : 'status.noDevices'
+        );
         UI.setStatus(message, 'warn');
         UI.showToast(message, 'error');
         return;
       }
 
-      choice = selectedOption.dataset;
+      if (selectedOption.value === DISPLAY_OPTION_VALUE || selectedOption.dataset?.type === 'display') {
+        setConnectionStatus('idle');
+        return;
+      }
+
+      choice = { ...selectedOption.dataset };
+      activeChoice = { ...choice };
       if (choice.key?.startsWith('scan:')) scanNumber++;
       UI.log(`Camera: ${choice.type} (${choice.label})`);
       frameTimer = setTimeout(() => {
@@ -961,6 +1325,7 @@
       const actualId = track.getSettings?.().deviceId;
       if (actualId && !deviceId) {
         choice = { key: 'view:' + normalizeLabel(track.label), browserId: actualId };
+        activeChoice = { ...choice };
       }
       detectDevices({ silent: true }).catch(() => {});
 
@@ -1340,6 +1705,8 @@
     state.currentDeviceType = null;
     state.currentDeviceId = '';
     state.currentDeviceLabel = '';
+    state.displaySurface = '';
+    activeChoice = null;
     updateResolutionSelectState();
     state.sourceWidth = 0;
     state.sourceHeight = 0;
@@ -1373,7 +1740,7 @@
   // Synchronous unload cleanup for pagehide / beforeunload / tab refresh-close
   function stopForUnload() {
     root.RecordingHandler?.interrupt();
-    if (!state.stream && !state.nativeSessionId && !state.currentDeviceType && !activeAbortController) {
+    if (!state.stream && !state.nativeSessionId && !state.currentDeviceType && !activeAbortController && !activeDisplayRequest) {
       return;
     }
     bumpGeneration();
@@ -1409,7 +1776,7 @@
   function updateActualResolution() {
     let w = 0;
     let h = 0;
-    if (state.currentDeviceType === 'webrtc' && state.activeTrack) {
+    if ((state.currentDeviceType === 'webrtc' || state.currentDeviceType === 'display') && state.activeTrack) {
       const s = state.activeTrack.getSettings ? state.activeTrack.getSettings() : {};
       w = UI.elements.preview.videoWidth || s.width || 0;
       h = UI.elements.preview.videoHeight || s.height || 0;
@@ -1473,7 +1840,7 @@
   }
 
   function checkQualityLoop() {
-    if (!state.currentDeviceType || !state.firstFrameReady) return;
+    if (!state.currentDeviceType || !state.firstFrameReady || state.currentDeviceType === 'display') return;
     const quality = measureBrightness();
     state.lastQuality = quality;
     if (quality.exposure === 'overexposed') {
@@ -1766,6 +2133,26 @@
         UI.elements.shutterFlash.addEventListener('animationend', onFlashEnd);
       }
 
+      const isDisplay = state.currentDeviceType === 'display';
+      const captureQuality = {
+        exposure: isDisplay ? 'not-applicable' : state.lastQuality.exposure,
+        brightness: isDisplay ? 0 : state.lastQuality.brightness,
+        capture_mode: isDisplay
+          ? 'display-media'
+          : state.currentDeviceType === 'webrtc'
+            ? 'webrtc-stream'
+            : state.currentDeviceType === 'native'
+              ? 'native-ffmpeg-preview'
+              : 'synthetic',
+        is_cropped: frame.isCropped,
+        annotation_count: frame.annotationCount,
+        software_adjustments: frame.softwareAdjustments,
+        capture_geometry: frame.exportPlan,
+      };
+      if (isDisplay) {
+        captureQuality.display_surface = state.displaySurface || 'unknown';
+      }
+
       const response = await fetch('/api/captures', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -1774,23 +2161,11 @@
           thumbnail: frame.thumbnail,
           width: frame.width,
           height: frame.height,
-          deviceLabel: state.currentDeviceLabel,
+          deviceLabel: getMetadataDeviceLabel(),
           subject: 'none',
           difficulty: 'none',
           notes: '',
-          quality: {
-            exposure: state.lastQuality.exposure,
-            brightness: state.lastQuality.brightness,
-            capture_mode: state.currentDeviceType === 'webrtc'
-              ? 'webrtc-stream'
-              : state.currentDeviceType === 'native'
-                ? 'native-ffmpeg-preview'
-                : 'synthetic',
-            is_cropped: frame.isCropped,
-            annotation_count: frame.annotationCount,
-            software_adjustments: frame.softwareAdjustments,
-            capture_geometry: frame.exportPlan,
-          },
+          quality: captureQuality,
         }),
       });
       const data = await response.json();
@@ -1852,6 +2227,18 @@
   }
 
   function refreshLocalizedUi() {
+    if (UI.elements.deviceSelect) {
+      Array.from(UI.elements.deviceSelect.options).forEach((opt) => {
+        if (opt.value === DISPLAY_OPTION_VALUE || opt.dataset?.type === 'display') {
+          const localized = UI.t('device.screenWindow');
+          opt.dataset.label = localized;
+          opt.textContent = localized;
+        }
+      });
+    }
+    if (state.currentDeviceType === 'display') {
+      state.currentDeviceLabel = getDisplaySurfaceLabel(state.displaySurface);
+    }
     updateActualResolution();
     updateResolutionSelectState();
     syncCameraUiChrome();
@@ -1864,6 +2251,11 @@
 
   root.CameraHandler = {
     state,
+    DISPLAY_OPTION_VALUE,
+    supportsDisplayMedia,
+    buildDisplayMediaOptions,
+    getMetadataDeviceLabel,
+    isSourceSwitchLocked,
     detectDevices,
     selectSource,
     start,

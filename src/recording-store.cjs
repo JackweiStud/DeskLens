@@ -8,6 +8,8 @@ const MAX_CHUNK = 8 * 1024 * 1024;
 const WEBM_HEADER = Buffer.from([0x1a, 0x45, 0xdf, 0xa3]);
 
 const CLUSTER = Buffer.from([0x1f, 0x43, 0xb6, 0x75]);
+const ALLOWED_SOURCE_TYPES = new Set(['webrtc', 'native', 'display', 'synthetic']);
+const ALLOWED_DISPLAY_SURFACES = new Set(['monitor', 'window', 'browser', 'unknown']);
 
 // Detect header-only stops without buffering the stream or invoking a transcoder.
 // Both four-byte markers can straddle network reads or MediaRecorder events.
@@ -46,7 +48,7 @@ function createRecordingStore(store, now, { idleMs = 30000 } = {}) {
     await session.file?.close().catch(() => {});
   }
 
-  async function start({ width, height, microphone, deviceLabel }) {
+  async function start({ width, height, microphone, deviceLabel, sourceType, displaySurface }) {
     if (![width, height].every(n => Number.isInteger(n) && n > 0 && n <= 32768)
         || typeof microphone !== 'boolean') throw error(400, 'Invalid recording settings.');
     if (sessions.size >= 4) throw error(409, 'Too many active recordings.');
@@ -56,12 +58,19 @@ function createRecordingStore(store, now, { idleMs = 30000 } = {}) {
     const day = formatDateDir(date);
     const relative = day + '/' + formatTimestamp(date) + suffix;
     const output = store.getOutputDir();
+    const meta = {
+      started_at: formatLocalIso(date), source: 'recording', width, height, microphone,
+      device_label: typeof deviceLabel === 'string' ? deviceLabel.slice(0, 512) : '',
+    };
+    if (typeof sourceType === 'string' && ALLOWED_SOURCE_TYPES.has(sourceType)) {
+      meta.source_type = sourceType;
+    }
+    if (typeof displaySurface === 'string' && ALLOWED_DISPLAY_SURFACES.has(displaySurface)) {
+      meta.display_surface = displaySurface;
+    }
     const session = {
       id, suffix, next: 0, bytes: 0, busy: true, tail: Buffer.alloc(0),
-      meta: {
-        started_at: formatLocalIso(date), source: 'recording', width, height, microphone,
-        device_label: typeof deviceLabel === 'string' ? deviceLabel.slice(0, 512) : '',
-      },
+      meta,
     };
     sessions.set(id, session);
     try {

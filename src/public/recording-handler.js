@@ -32,7 +32,13 @@
     el.recordMic.classList.toggle('muted', !microphone);
     el.micToggle.setAttribute('aria-checked', String(microphone));
     el.micStatus.textContent = micState;
-    document.body.classList.toggle('is-recording', Boolean(current));
+    const active = Boolean(current);
+    document.body.classList.toggle('is-recording', active);
+    if (el.deviceSelect) el.deviceSelect.disabled = active;
+    if (el.deviceSelectorBtn) {
+      el.deviceSelectorBtn.classList?.toggle('is-locked', active);
+      el.deviceSelectorBtn.setAttribute?.('aria-disabled', String(active));
+    }
     if (changed) root.DeskLensApp.clampAllFloatingToolbars();
     if (phase === 'recording') {
       el.recordTime.textContent = root.DeskLensUiLogic.formatDuration(performance.now() - current.started);
@@ -209,8 +215,19 @@
       if (audio) stream.addTrack(audio);
       for (const track of s.tracks) track.onended = () => fail(s);
       const recorder = s.recorder = new root.MediaRecorder(stream, { mimeType });
-      const { id } = await post('start', { width: canvas.width, height: canvas.height,
-        deviceLabel: camera.currentDeviceLabel, microphone: withMic });
+      const startPayload = {
+        width: canvas.width,
+        height: canvas.height,
+        deviceLabel: typeof root.CameraHandler.getMetadataDeviceLabel === 'function'
+          ? root.CameraHandler.getMetadataDeviceLabel()
+          : camera.currentDeviceLabel,
+        microphone: withMic,
+      };
+      if (camera.currentDeviceType === 'display') {
+        startPayload.sourceType = 'display';
+        startPayload.displaySurface = camera.displaySurface || 'unknown';
+      }
+      const { id } = await post('start', startPayload);
       if (!id) throw new Error('Missing recording session');
       if (s !== current) return post(id + '/abort', {}).catch(() => {});
       s.id = id;
@@ -256,5 +273,9 @@
     if (current && current.phase !== 'saving') fail(current);
   }
 
-  root.RecordingHandler = { init, start, stop, interrupt };
+  function isActive() {
+    return Boolean(current);
+  }
+
+  root.RecordingHandler = { init, start, stop, interrupt, isActive };
 })(window);
