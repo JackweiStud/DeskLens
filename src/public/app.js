@@ -12,6 +12,7 @@
     history: () => UI.elements.historyPopover,
     settings: () => UI.elements.settingsPopover,
     colorPicker: () => UI.elements.colorPickerPopover,
+    penWidth: () => UI.elements.penWidthPopover,
   };
 
   window.addEventListener('DOMContentLoaded', async () => {
@@ -83,6 +84,8 @@
 
   function syncPopoverExpandedAttributes() {
     UI.elements.recordOptions?.setAttribute('aria-expanded', String(openPopoverId === 'record'));
+    UI.elements.penWidthButton?.setAttribute('aria-expanded', String(openPopoverId === 'penWidth'));
+    UI.elements.penWidthButton?.classList.toggle('active', openPopoverId === 'penWidth');
     if (UI.elements.deviceSelectorBtn) {
       UI.elements.deviceSelectorBtn.setAttribute('aria-expanded', String(openPopoverId === 'device'));
     }
@@ -133,6 +136,26 @@
     pop.style.top = `${clamped.top}px`;
   }
 
+  function positionPenWidthPopover() {
+    const pop = UI.elements.penWidthPopover;
+    const trigger = UI.elements.penWidthButton;
+    const stage = UI.elements.stageViewport;
+    if (!pop || !trigger || !stage) return;
+    const stageRect = stage.getBoundingClientRect();
+    const rect = trigger.getBoundingClientRect();
+    const width = pop.offsetWidth || 212;
+    const height = pop.offsetHeight || 94;
+    let left = rect.right - stageRect.left + 14;
+    if (left + width > stageRect.width - 12) left = rect.left - stageRect.left - width - 14;
+    const pos = root.DeskLensUiLogic.clampToolbarPosition({
+      left, top: rect.top - stageRect.top + (rect.height - height) / 2,
+      toolbarWidth: width, toolbarHeight: height,
+      viewportWidth: stageRect.width, viewportHeight: stageRect.height, margin: 12,
+    });
+    pop.style.left = pos.left + 'px';
+    pop.style.top = pos.top + 'px';
+  }
+
   function positionRecordingOptions() {
     const pop = UI.elements.recordPopover;
     const rect = UI.elements.recordControls.getBoundingClientRect();
@@ -157,6 +180,10 @@
     }
     if (id === 'colorPicker') {
       positionColorPickerPopover();
+    }
+    if (id === 'penWidth') {
+      positionPenWidthPopover();
+      document.getElementById('penWidth')?.focus();
     }
     syncPopoverExpandedAttributes();
   }
@@ -315,6 +342,7 @@
       if (openPopoverId === 'colorPicker' && toolbarEl === UI.elements.leftToolbar) {
         positionColorPickerPopover();
       }
+      if (openPopoverId === 'penWidth' && toolbarEl === UI.elements.leftToolbar) positionPenWidthPopover();
     });
 
     const endDrag = (e) => {
@@ -353,6 +381,7 @@
     clampToolbarEl(UI.elements.leftToolbar);
     clampToolbarEl(UI.elements.fullscreenToolbar);
     if (openPopoverId === 'record') positionRecordingOptions();
+    if (openPopoverId === 'penWidth') positionPenWidthPopover();
     if (openPopoverId === 'colorPicker') {
       positionColorPickerPopover();
     }
@@ -475,6 +504,13 @@
       });
     }
 
+    UI.elements.penWidthButton?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      togglePopover('penWidth');
+    });
+    UI.elements.leftToolbar?.addEventListener('scroll', () => {
+      if (openPopoverId === 'penWidth') positionPenWidthPopover();
+    }, true);
     UI.elements.recordOptions?.addEventListener('click', () => togglePopover('record'));
 
     // Quality Reset (resets ONLY quality layer)
@@ -497,6 +533,7 @@
         || e.target.closest('#historyButton')
         || e.target.closest('#settingsButton')
         || e.target.closest('#customColorButton')
+        || e.target.closest('#penWidthButton')
       ) {
         return;
       }
@@ -520,6 +557,7 @@
     if (UI.elements.toolbarToggleBtn && UI.elements.leftToolbar) {
       UI.elements.toolbarToggleBtn.addEventListener('click', () => {
         const isCollapsed = UI.elements.leftToolbar.classList.toggle('collapsed');
+        if (isCollapsed && (openPopoverId === 'penWidth' || openPopoverId === 'colorPicker')) closePopovers();
         syncCollapseButtonSemantics();
         clampAllFloatingToolbars();
         UI.log(isCollapsed ? UI.t('log.leftCollapsed') : UI.t('log.leftExpanded'));
@@ -556,6 +594,7 @@
     if (UI.elements.cleanAnnotateButton) {
       UI.elements.cleanAnnotateButton.addEventListener('click', () => {
         cleanAnnotating = !cleanAnnotating;
+        if (!cleanAnnotating) closePopovers();
         applyModeClasses();
         if (cleanAnnotating && root.AnnotationHandler && !root.AnnotationHandler.state.currentTool) {
           root.AnnotationHandler.selectTool('pen', { toggle: false });
@@ -625,6 +664,7 @@
           root.AnnotationHandler?.cancelTextEdit();
         } else if (keyAction === 'close-popover') {
           if (openPopoverId === 'record') UI.elements.recordOptions.focus();
+          if (openPopoverId === 'penWidth') UI.elements.penWidthButton?.focus();
           closePopovers();
         } else if (keyAction === 'cancel-crop') {
           root.AnnotationHandler?.clearCropSelection();

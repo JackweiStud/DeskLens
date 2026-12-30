@@ -37,6 +37,13 @@
     return Math.max(3, Math.round(Math.max(w, h) * 0.0035));
   }
 
+  function renderWidthPreview() {
+    const preview = document.getElementById('penWidthPreview');
+    if (!preview || !widthInput) return;
+    preview.style.height = Math.min(22, Math.max(1, Number(widthInput.value))) + 'px';
+    preview.style.backgroundColor = state.currentColor;
+  }
+
   function syncPenWidth(transform) {
     if (!widthInput) return;
     const width = defaultPenWidth(transform.sourceWidth, transform.sourceHeight);
@@ -44,6 +51,7 @@
     widthInput.max = String(Math.max(12, width));
     widthInput.value = String(width);
     if (widthValue) widthValue.value = String(width);
+    renderWidthPreview();
   }
 
   function getTransform() {
@@ -133,6 +141,7 @@
     const normalized = root.DeskLensUiLogic.normalizeHexColor(hex);
     if (!normalized) return;
     state.currentColor = normalized;
+    renderWidthPreview();
     renderColorControls();
     UI.log(UI.t('log.colorChanged', { color: normalized }));
   }
@@ -375,7 +384,9 @@
     widthInput?.addEventListener('input', () => {
       state.penWidth = Number(widthInput.value);
       if (widthValue) widthValue.value = widthInput.value;
+      renderWidthPreview();
     });
+    renderWidthPreview();
 
     // Bind all [data-tool] buttons in left toolbar & shared controls
     document.addEventListener('click', (e) => {

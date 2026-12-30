@@ -53,6 +53,8 @@
     colorPicker: document.getElementById('colorPicker'),
     customColorButton: document.getElementById('customColorButton'),
     colorPickerPopover: document.getElementById('colorPickerPopover'),
+    penWidthButton: document.getElementById('penWidthButton'),
+    penWidthPopover: document.getElementById('penWidthPopover'),
 
     // Crop & text overlays
     cropActionToolbar: document.getElementById('cropActionToolbar'),
