@@ -1131,7 +1131,7 @@ async function cameraFixture(options = {}) {
     ink.selectTool(tool, { toggle: false });
     pointer('down');
     pointer('move', 600, 400);
-    pointer('up');
+    pointer('up', 600, 400);
   }
   function setWidth(width) {
     const slider = rt.el('penWidth');
@@ -1168,7 +1168,7 @@ test('source-pixel pen width follows the original default, then stays per stroke
   pointer('down');
   setWidth(12);
   pointer('move', 450, 350);
-  pointer('up');
+  pointer('up', 450, 350);
   app.enterFullscreenWorkMode();
   ink.setCurrentColor('#0066FF');
   stroke();
@@ -1230,7 +1230,7 @@ test('one recorder follows live, raw frozen and restored camera frames with matc
   assert.deepEqual(recorded().at(-1).ink, [2, 9]);
   assert.equal(recorded().at(-2).el, still);
   assert.equal(recorded().at(-2).tag, 'A2');
-  pointer('up');
+  pointer('up', 350, 350);
   camera.setZoom(2);
   camera.rotate90();
   camera.panBy(15, 25);
@@ -1430,5 +1430,52 @@ test('late save of a presentation crop cannot clear a new live selection', async
   assert.equal((await saving).saved, true);
   assert.equal(ink.state.cropBox, next);
   assert.equal(rt.el('cropActionToolbar').hidden, false);
+  await camera.stop();
+});
+
+test('rapid geometry commits the pointerup endpoint, including no intermediate move, and skips zero-area history', async () => {
+  const { camera, ink, pointer, firstFrame } = await cameraFixture();
+  await camera.start();
+  await firstFrame();
+  for (const tool of ['rect', 'circle']) {
+    const drag = (start, end, intermediate) => {
+      ink.resetForSource();
+      ink.selectTool(tool, { toggle: false });
+      pointer('down', ...start);
+      if (intermediate) pointer('move', ...intermediate);
+      pointer('up', ...end);
+      assert.equal(ink.state.shapes.length, 1, tool + ' commits one shape');
+      assert.equal(ink.state.undoHistory.length, 1);
+      return ink.state.shapes[0];
+    };
+    const a = [200, 200], b = [600, 400];
+    const slow = drag(a, b, b);
+    const fast = drag(a, b);
+    assert.deepEqual(fast, slow, tool + ' must use the release point without a move');
+    const partial = drag(a, b, [300, 250]);
+    assert.deepEqual(partial, slow, tool + ' must not keep the stale last move');
+    const reverse = drag(b, a);
+    assert.deepEqual(reverse.start, slow.end);
+    assert.deepEqual(reverse.end, slow.start);
+    ink.resetForSource();
+    pointer('down', ...a);
+    pointer('up', ...a);
+    assert.equal(ink.state.shapes.length, 0, 'same-point click is not a shape');
+    assert.equal(ink.state.undoHistory.length, 0, 'same-point click is not undoable');
+    pointer('down', ...a);
+    pointer('move', ...b);
+    pointer('cancel', ...b);
+    pointer('up', ...b);
+    assert.equal(ink.state.shapes.length, 0, 'cancelled gesture stays cancelled');
+  }
+  ink.selectTool('crop', { toggle: false });
+  pointer('down', 200, 200);
+  pointer('up', 600, 400);
+  assert.ok(ink.state.cropBox, 'quick crop also receives final endpoint');
+  ink.resetForSource();
+  ink.selectTool('pen', { toggle: false });
+  pointer('down', 200, 200);
+  pointer('up', 200, 200);
+  assert.equal(ink.state.shapes[0].points.length, 1, 'pen single tap remains meaningful');
   await camera.stop();
 });

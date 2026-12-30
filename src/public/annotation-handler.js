@@ -515,7 +515,7 @@
     }
 
     canvas.addEventListener('pointerdown', handlePointerDown);
-    canvas.addEventListener('pointermove', handlePointerMove);
+    canvas.addEventListener('pointermove', updatePointerGesture);
     canvas.addEventListener('pointerup', handlePointerUp);
     canvas.addEventListener('pointercancel', handlePointerCancel);
     canvas.addEventListener('lostpointercapture', handlePointerCancel);
@@ -668,13 +668,14 @@
     render();
   }
 
-  function handlePointerMove(e) {
-    if (e.pointerId !== activePointer) return;
+  // Both pointermove and pointerup carry a position; the last event is authoritative.
+  function updatePointerGesture(e) {
+    if (e.pointerId !== activePointer || !Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
     if (state.isPanning && state.panLastClient) {
       const dx = e.clientX - state.panLastClient.x;
       const dy = e.clientY - state.panLastClient.y;
       state.panLastClient = { x: e.clientX, y: e.clientY };
-      if (root.CameraHandler) {
+      if (root.CameraHandler && (dx || dy)) {
         root.CameraHandler.panBy(dx, dy);
       }
       return;
@@ -739,8 +740,12 @@
     if (!state.activeShape) return;
     const pt = getNormalizedPoint(e, { clampToSource: true });
     if (state.activeShape.type === 'pen' || state.activeShape.type === 'eraser') {
+      const last = state.activeShape.points.at(-1);
+      if (last && last.x === pt.x && last.y === pt.y) return;
       state.activeShape.points.push(pt);
     } else {
+      const end = state.activeShape.end;
+      if (end && end.x === pt.x && end.y === pt.y) return;
       state.activeShape.end = pt;
     }
     render();
@@ -748,6 +753,8 @@
 
   function handlePointerUp(e) {
     if (e.pointerId !== activePointer) return;
+    // A fast drag may deliver no intermediate pointermove or an outdated last move.
+    updatePointerGesture(e);
     releasePointer();
 
     if (state.isPanning) {
@@ -786,6 +793,13 @@
     }
 
     if (!state.activeShape) return;
+    const shape = state.activeShape;
+    if ((shape.type === 'rect' || shape.type === 'circle') &&
+        (shape.start.x === shape.end.x || shape.start.y === shape.end.y)) {
+      state.activeShape = null;
+      render();
+      return;
+    }
     state.undoHistory.push([...state.shapes]);
     if (state.undoHistory.length > 20) state.undoHistory.shift();
     state.shapes.push(state.activeShape);
