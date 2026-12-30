@@ -64,6 +64,8 @@
   let activeTrackCleanup = null;
   let pendingNativeFrame = null;
   let activeChoice = null;
+  let presenting = false;
+  let frozenFrame = null;
   let displayRequestSeq = 0;
   let activeDisplayRequest = null;
 
@@ -425,6 +427,7 @@
     } else if (status !== 'live') {
       state.firstFrameReady = false;
     }
+    if (status === 'live') freezeCameraIfReady();
     notifyStateChange();
   }
 
@@ -549,7 +552,7 @@
     };
   }
 
-  function getActiveSourceInfo() {
+  function getLiveSourceInfo() {
     if (state.currentDeviceType === 'synthetic' && state.syntheticSource) {
       const el = state.syntheticSource;
       const w = el.naturalWidth || el.videoWidth || el.width || state.sourceWidth || 0;
@@ -569,6 +572,55 @@
       return { element: el, width: w, height: h };
     }
     return { element: null, width: state.sourceWidth || 0, height: state.sourceHeight || 0 };
+  }
+
+  // Preview, geometry, stills and recording all read the same raw source.
+  // The transport continues decoding underneath the single presentation canvas.
+  function getActiveSourceInfo() {
+    return frozenFrame || getLiveSourceInfo();
+  }
+
+  function freezeCameraIfReady() {
+    if (!presenting || frozenFrame || !state.firstFrameReady) return;
+    if (state.currentDeviceType !== 'webrtc' && state.currentDeviceType !== 'native') return;
+    const { element, width, height } = getLiveSourceInfo();
+    if (!element || !width || !height) return;
+    if (state.currentDeviceType === 'webrtc') {
+      if (element.srcObject !== state.stream || element.readyState < 2 || !element.videoWidth || !element.videoHeight) return;
+    } else if (!element.naturalWidth || !element.naturalHeight) return;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    canvas.classList.add('stage-media');
+    try {
+      canvas.getContext('2d', { alpha: false }).drawImage(element, 0, 0, width, height);
+    } catch (err) {
+      UI.log(err.message, 'warn');
+      return;
+    }
+    UI.elements.stageViewport.insertBefore(canvas, UI.elements.annotationCanvas);
+    element.style.opacity = '0';
+    frozenFrame = { element: canvas, width, height, liveElement: element };
+  }
+
+  function releaseFrozenFrame() {
+    if (!frozenFrame) return;
+    frozenFrame.liveElement.style.opacity = '';
+    frozenFrame.element.remove();
+    frozenFrame.element.width = frozenFrame.element.height = 0;
+    frozenFrame = null;
+  }
+
+  function setViewMode(mode) {
+    presenting = mode === 'clean';
+    if (presenting) {
+      freezeCameraIfReady();
+    } else if (frozenFrame) {
+      releaseFrozenFrame();
+      root.AnnotationHandler?.resetForSource();
+    }
+    setFitMode(mode === 'normal' ? 'contain' : 'cover');
   }
 
   function getViewTransform() {
@@ -609,6 +661,7 @@
     const filterStr = getEffectiveSoftwareFilterString();
 
     const targets = [UI.elements.preview, UI.elements.nativePreview];
+    if (frozenFrame) targets.push(frozenFrame.element);
     if (state.syntheticSource && state.syntheticSource.style) {
       targets.push(state.syntheticSource);
     }
@@ -1180,7 +1233,7 @@
         UI.elements.preview.onresize = () => {
           if (gen !== state.sessionGeneration || state.activeTrack !== track) return;
           if (!state.firstFrameReady) {
-            onFirstFrame();
+            if (UI.elements.preview.readyState >= 2) onFirstFrame();
             return;
           }
           const nextW = UI.elements.preview.videoWidth || 0;
@@ -1196,9 +1249,6 @@
           if (gen !== state.sessionGeneration || state.activeTrack !== track) return;
           handleSessionError(UI.t('status.noFrame', { label: state.currentDeviceLabel }), gen);
         };
-        if (UI.elements.preview.readyState >= 2 && UI.elements.preview.videoWidth > 0) {
-          onFirstFrame();
-        }
       });
     }, (err) => {
       if (activeDisplayRequest?.id === reqId) activeDisplayRequest = null;
@@ -1346,8 +1396,11 @@
       UI.elements.nativePreview.hidden = true;
       if (UI.elements.resolutionMode) UI.elements.resolutionMode.disabled = false;
 
+      // Wait for loadeddata. Immediately after replacing srcObject the dimensions
+      // and readyState may still describe the previous stream.
       const onFirstFrame = async () => {
         if (gen !== state.sessionGeneration || state.activeTrack !== track || state.firstFrameReady) return;
+        if (UI.elements.preview.srcObject !== stream) return;
         const w = UI.elements.preview.videoWidth || 0;
         const h = UI.elements.preview.videoHeight || 0;
         if (w <= 0 || h <= 0) return;
@@ -1373,9 +1426,6 @@
         if (gen !== state.sessionGeneration || state.activeTrack !== track) return;
         handleSessionError(UI.t('status.noFrame', { label: state.currentDeviceLabel }), gen);
       };
-      if (UI.elements.preview.readyState >= 2 && UI.elements.preview.videoWidth > 0) {
-        await onFirstFrame();
-      }
     } catch (err) {
       if (gen !== state.sessionGeneration || signal.aborted || isAbortError(err)) return;
       UI.setStatus(UI.t('status.webrtcFailed', { message: err.message }), 'error');
@@ -1461,9 +1511,8 @@
 
     UI.elements.nativePreview.onerror = () => {
       revokeUrlSafe(nextUrl);
-      if (state.nativeInFlightUrl === nextUrl) {
-        state.nativeInFlightUrl = '';
-      }
+      if (gen !== state.sessionGeneration || state.nativeInFlightUrl !== nextUrl) return;
+      state.nativeInFlightUrl = '';
       finishFrameAttempt();
     };
 
@@ -1651,6 +1700,8 @@
     nextStatus = 'idle',
     useBeacon = false,
   } = {}) {
+    releaseFrozenFrame();
+    root.AnnotationHandler?.resetForSource();
     if (activeTrackCleanup) {
       try { activeTrackCleanup(); } catch (_) {}
       activeTrackCleanup = null;
@@ -1741,6 +1792,7 @@
   function stopForUnload() {
     root.RecordingHandler?.interrupt();
     if (!state.stream && !state.nativeSessionId && !state.currentDeviceType && !activeAbortController && !activeDisplayRequest) {
+      root.AnnotationHandler?.resetForSource();
       return;
     }
     bumpGeneration();
@@ -2066,7 +2118,7 @@
 
   function generateCaptureFrame() {
     const src = getActiveSourceInfo();
-    if (!src.element || src.width <= 0 || src.height <= 0) {
+    if (!state.firstFrameReady || !src.element || src.width <= 0 || src.height <= 0) {
       throw new Error(UI.t('error.cameraNotReady'));
     }
 
@@ -2120,6 +2172,7 @@
     UI.setStatus(UI.t('status.saving'), 'normal');
 
     try {
+      const crop = root.AnnotationHandler?.state.cropBox;
       const frame = generateCaptureFrame();
 
       if (UI.elements.shutterFlash) {
@@ -2175,7 +2228,7 @@
         root.RecentHandler.addRecentCapture(data);
       }
 
-      if (frame.isCropped && root.AnnotationHandler) {
+      if (frame.isCropped && crop && crop === root.AnnotationHandler.state.cropBox) {
         root.AnnotationHandler.clearCropSelection();
       }
 
@@ -2270,6 +2323,7 @@
     getViewTransform,
     applyViewTransform,
     setFitMode,
+    setViewMode,
     setZoom,
     zoomIn,
     zoomOut,

@@ -9,6 +9,7 @@
 
   const state = {
     currentTool: 'crop',       // 'pen' | 'rect' | 'circle' | 'eraser' | 'text' | 'crop' | 'pan' | null
+    penWidth: null,           // Source pixels. Until adjusted, follow the original resolution-based width.
     currentColor: '#111111',  // Initial black
     mruColors: root.DeskLensUiLogic
       ? root.DeskLensUiLogic.DEFAULT_MRU_COLORS.slice()
@@ -27,6 +28,23 @@
     isPanning: false,
     panLastClient: null,
   };
+
+  let activePointer = null;
+  let widthInput;
+  let widthValue;
+
+  function defaultPenWidth(w, h) {
+    return Math.max(3, Math.round(Math.max(w, h) * 0.0035));
+  }
+
+  function syncPenWidth(transform) {
+    if (!widthInput) return;
+    const width = defaultPenWidth(transform.sourceWidth, transform.sourceHeight);
+    if (widthInput.value === String(width) && widthValue?.value === String(width)) return;
+    widthInput.max = String(Math.max(12, width));
+    widthInput.value = String(width);
+    if (widthValue) widthValue.value = String(width);
+  }
 
   function getTransform() {
     if (root.CameraHandler && typeof root.CameraHandler.getViewTransform === 'function') {
@@ -225,13 +243,17 @@
     }
   }
 
-  function clearCropSelection() {
+  function resetCrop() {
     state.cropBox = null;
     state.isDrawingCrop = false;
     state.dragHandle = null;
     state.dragStartPoint = null;
     state.dragStartBox = null;
     hideCropToolbar();
+  }
+
+  function clearCropSelection() {
+    resetCrop();
     render();
   }
 
@@ -253,7 +275,16 @@
     if (container) container.hidden = true;
   }
 
+  function releasePointer() {
+    if (activePointer === null) return;
+    const canvas = UI.elements.annotationCanvas;
+    const id = activePointer;
+    activePointer = null;
+    if (canvas?.hasPointerCapture?.(id)) canvas.releasePointerCapture(id);
+  }
+
   function cancelActiveGesture() {
+    releasePointer();
     state.activeShape = null;
     state.isPanning = false;
     state.panLastClient = null;
@@ -263,10 +294,21 @@
     render();
   }
 
+  // Unlike the undoable Clear button, pixels and pending edits belong to one view only.
+  function resetForSource() {
+    state.shapes = [];
+    state.undoHistory = [];
+    resetCrop();
+    cancelTextEdit();
+    const input = document.getElementById('textEditorInput');
+    if (input) input.value = '';
+    cancelActiveGesture();
+  }
+
   function commitText() {
     const container = document.getElementById('textEditorContainer');
     const input = document.getElementById('textEditorInput');
-    if (!container || !input || !input.value.trim()) {
+    if (!container || container.hidden || !input || !input.value.trim()) {
       cancelTextEdit();
       return;
     }
@@ -327,6 +369,13 @@
   function init() {
     const canvas = UI.elements.annotationCanvas;
     if (!canvas) return;
+
+    widthInput = document.getElementById('penWidth');
+    widthValue = document.getElementById('penWidthValue');
+    widthInput?.addEventListener('input', () => {
+      state.penWidth = Number(widthInput.value);
+      if (widthValue) widthValue.value = widthInput.value;
+    });
 
     // Bind all [data-tool] buttons in left toolbar & shared controls
     document.addEventListener('click', (e) => {
@@ -458,6 +507,7 @@
     canvas.addEventListener('pointermove', handlePointerMove);
     canvas.addEventListener('pointerup', handlePointerUp);
     canvas.addEventListener('pointercancel', handlePointerCancel);
+    canvas.addEventListener('lostpointercapture', handlePointerCancel);
 
     window.addEventListener('resize', resizeCanvas);
     syncToolButtons();
@@ -498,7 +548,8 @@
   function handlePointerDown(e) {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     const canvas = UI.elements.annotationCanvas;
-    if (!state.currentTool) return;
+    if (!state.currentTool || (activePointer !== null && activePointer !== e.pointerId)) return;
+    activePointer = e.pointerId;
 
     if (typeof canvas.setPointerCapture === 'function') {
       try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
@@ -540,7 +591,7 @@
       input.style.minWidth = `${Math.min(140, estimatedW)}px`;
 
       container.hidden = false;
-      setTimeout(() => input.focus(), 20);
+      setTimeout(() => { if (!container.hidden) input.focus(); }, 20);
       return;
     }
 
@@ -595,15 +646,19 @@
 
     if (state.currentTool === 'eraser') {
       state.activeShape = { type: 'eraser', points: [pt] };
-    } else if (state.currentTool === 'pen') {
-      state.activeShape = { type: 'pen', color: state.currentColor, points: [pt] };
     } else {
-      state.activeShape = { type: state.currentTool, color: state.currentColor, start: pt, end: pt };
+      const t = getTransform();
+      const width = state.penWidth ?? defaultPenWidth(t.sourceWidth, t.sourceHeight);
+      const stroke = { type: state.currentTool, color: state.currentColor, width };
+      state.activeShape = state.currentTool === 'pen'
+        ? { ...stroke, points: [pt] }
+        : { ...stroke, start: pt, end: pt };
     }
     render();
   }
 
   function handlePointerMove(e) {
+    if (e.pointerId !== activePointer) return;
     if (state.isPanning && state.panLastClient) {
       const dx = e.clientX - state.panLastClient.x;
       const dy = e.clientY - state.panLastClient.y;
@@ -681,10 +736,8 @@
   }
 
   function handlePointerUp(e) {
-    const canvas = UI.elements.annotationCanvas;
-    if (typeof canvas.releasePointerCapture === 'function') {
-      try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
-    }
+    if (e.pointerId !== activePointer) return;
+    releasePointer();
 
     if (state.isPanning) {
       state.isPanning = false;
@@ -732,7 +785,8 @@
     render();
   }
 
-  function handlePointerCancel() {
+  function handlePointerCancel(e) {
+    if (e.pointerId !== activePointer) return;
     cancelActiveGesture();
   }
 
@@ -782,7 +836,7 @@
     }
 
     ctx.strokeStyle = shape.color || '#111111';
-    ctx.lineWidth = Math.max(3, Math.round(Math.max(w, h) * 0.0035));
+    ctx.lineWidth = shape.width ?? defaultPenWidth(w, h);
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
@@ -831,6 +885,7 @@
     const dpr = window.devicePixelRatio || 1;
     const t = getTransform();
 
+    if (state.penWidth === null) syncPenWidth(t);
     ctx.clearRect(0, 0, w, h);
 
     // 1. Draw annotations via exact source -> viewport transform
@@ -957,6 +1012,7 @@
     recordUsedColor,
     undo,
     clearAll,
+    resetForSource,
     isTextEditing,
     hasActiveCrop,
     isGestureActive,

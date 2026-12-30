@@ -1140,7 +1140,7 @@ test('shared recording controls follow modes, composite live ink and stop on cam
     el[name] = make('div');
   }
   for (const button of [el.selectCopyButton, el.fsSelectCopyButton, el.cleanCropButton]) {
-    button.after = item => { item.anchor = button; };
+    button.before = button.after = item => { item.anchor = button; };
   }
   el.micToggle.focus = () => {};
   let stopped = 0, copied = 0, clock = 0, encoded;

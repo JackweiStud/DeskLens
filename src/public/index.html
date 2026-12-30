@@ -206,7 +206,12 @@
                 </button>
               </div>
 
-              <div class="toolbar-rule" role="separator"></div>
+              <div class="pen-width">
+                <input id="penWidth" type="range" aria-orientation="vertical" min="1" max="12" step="1" value="6"
+                  data-i18n-title="tool.penWidth" data-i18n-aria="tool.penWidth"
+                  title="Pen width (px)" aria-label="Pen width (px)" />
+                <output id="penWidthValue" for="penWidth" aria-hidden="true">6</output>
+              </div>
 
               <!-- 3 Actual-use MRU Color Dots + Multicolor Picker Trigger -->
               <div id="colorPicker" class="color-stack" aria-label="Colors">

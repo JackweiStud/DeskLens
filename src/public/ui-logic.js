@@ -10,7 +10,8 @@
   const VALID_TOOLS = ['pen', 'rect', 'circle', 'eraser', 'text', 'crop', 'pan'];
 
   function isTypingTarget(target) {
-    if (!target || typeof target.matches !== 'function') return false;
+    // The pen slider owns its arrow keys, but presentation and capture shortcuts still apply.
+    if (!target || target.id === 'penWidth' || typeof target.matches !== 'function') return false;
     return target.matches('input, select, textarea, [contenteditable="true"]');
   }
 
@@ -49,7 +50,7 @@
     return requestedTool;
   }
 
-  // Safe Esc precedence: cancel active operation first, then exit mode, NEVER clear annotations.
+  // Escape cancels the active operation before leaving a mode.
   function resolveEscapeAction({
     textEditing = false,
     openPopover = null,

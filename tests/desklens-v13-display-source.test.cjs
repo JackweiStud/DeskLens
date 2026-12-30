@@ -7,7 +7,7 @@ const { Readable } = require('node:stream');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const { createDeskLensApp } = require('../src/server.cjs');
+const { createDeskLensApp, formatMjpegPart } = require('../src/server.cjs');
 
 const repoRoot = path.resolve(__dirname, '..');
 const SAMPLE_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0xff, 0xd9]);
@@ -225,7 +225,7 @@ function createDisplayTestHarness({
   }
 
   const drawCalls = [];
-  function makeFakeCtx() {
+  function makeFakeCtx(target) {
     return {
       filter: 'none',
       strokeStyle: '#111111',
@@ -236,11 +236,15 @@ function createDisplayTestHarness({
       font: '24px sans-serif',
       globalCompositeOperation: 'source-over',
       save() {}, restore() {}, scale() {}, translate() {}, rotate() {},
-      clearRect() {}, fillRect() {}, strokeRect() {}, beginPath() {},
-      moveTo() {}, lineTo() {}, stroke() {}, fill() {}, arc() {}, ellipse() {},
+      clearRect() { target.ink = []; },
+      fillRect() {}, strokeRect() {}, beginPath() {},
+      moveTo() {}, lineTo() {}, stroke() { target.ink.push(this.lineWidth); },
+      fill() {}, arc() {}, ellipse() {},
       setLineDash() {}, fillText() {},
       drawImage(el, ...rest) {
-        drawCalls.push({ el, rest });
+        // Copy the frame tag at draw time, just as a canvas copies source pixels.
+        if (el.frameTag !== undefined) target.frameTag = el.frameTag;
+        drawCalls.push({ el, rest, target, filter: this.filter, tag: el.frameTag, ink: el.ink?.slice() });
       },
       getImageData: () => ({ data: new Uint8ClampedArray(16).fill(250) }), // bright pixels to test no overexposure warning on display
     };
@@ -325,6 +329,7 @@ function createDisplayTestHarness({
         return child;
       },
       insertBefore(child) { child.parentNode = this; this.children.unshift(child); return child; },
+      before(node) { node.anchor = this; },
       after(node) { node.anchor = this; },
       remove() {
         if (this.parentNode && Array.isArray(this.parentNode.children)) {
@@ -346,7 +351,7 @@ function createDisplayTestHarness({
       getBoundingClientRect() {
         return { left: 0, top: 0, width: this.clientWidth, height: this.clientHeight, right: this.clientWidth, bottom: this.clientHeight };
       },
-      getContext() { return makeFakeCtx(); },
+      getContext() { return makeFakeCtx(this); },
       toDataURL() { return SAMPLE_JPEG_DATA_URL; },
     };
     if (id === 'deviceSelect') {
@@ -369,6 +374,7 @@ function createDisplayTestHarness({
     'recordControls', 'recordButton', 'recordLabel', 'recordOptions', 'recordTime', 'recordMic',
     'recordPopover', 'micToggle', 'micStatus',
     'settingsButton', 'settingsPopover', 'previewWrap', 'stageViewport', 'preview', 'nativePreview',
+    'penWidth', 'penWidthValue', 'textEditorContainer', 'textEditorInput', 'textConfirmBtn',
     'annotationCanvas', 'scratchCanvas', 'shutterFlash', 'standbyOverlay',
     'leftToolbar', 'leftToolbarDragHandle', 'toolbarToggleBtn', 'annotationToolbar',
     'undoButton', 'clearAnnotationsButton', 'colorPicker', 'customColorButton',
@@ -384,6 +390,7 @@ function createDisplayTestHarness({
     'systemDevicesList', 'browserDevicesList',
   ].forEach((id) => makeEl(id, id === 'deviceSelect' ? 'select' : 'div'));
 
+  elementsById.get('textEditorContainer').hidden = true;
   const statusTextEl = makeEl('', 'span');
   elementsById.get('deviceStatusPill').querySelector = () => statusTextEl;
 
@@ -445,6 +452,7 @@ function createDisplayTestHarness({
           };
           const tracks = [canvasTrack];
           return {
+            canvas: node,
             getTracks: () => tracks,
             addTrack: (t) => tracks.push(t),
           };
@@ -1106,4 +1114,321 @@ test('recording locks source switching, supports all 3 modes & EN/ZH, saves clea
   const errDayDir = path.join(errWorkDir, '2026-12-29');
   assert.ok(fs.readdirSync(errDayDir).some((f) => f.endsWith('.webm.part')), 'abnormal failure must retain .part recovery file');
   await rtErr.sandbox.CameraHandler.stop();
+});
+
+async function cameraFixture(options = {}) {
+  const rt = createDisplayTestHarness({
+    browserDevices: [{ kind: 'videoinput', label: 'Desk USB Camera', deviceId: 'usb-1' }],
+    getUserMediaImpl: async () => createSimulatedDisplayStream({ rawLabel: 'Desk USB Camera' }),
+    ...options,
+  });
+  await rt.boot();
+  const { CameraHandler: camera, AnnotationHandler: ink, DeskLensApp: app } = rt.sandbox;
+  const video = rt.el('preview');
+  const pointer = (type, x = 200, y = 200, pointerId = 1) =>
+    rt.el('annotationCanvas').dispatchEvent({ type: 'pointer' + type, pointerId, clientX: x, clientY: y });
+  function stroke(tool = 'pen') {
+    ink.selectTool(tool, { toggle: false });
+    pointer('down');
+    pointer('move', 600, 400);
+    pointer('up');
+  }
+  function setWidth(width) {
+    const slider = rt.el('penWidth');
+    slider.value = String(width);
+    slider.dispatchEvent({ type: 'input' });
+  }
+  async function firstFrame(tag = 'A') {
+    video.frameTag = tag;
+    rt.deliverVideoFrame(1280, 720);
+    await waitForState(() => camera.state.firstFrameReady, 'first video frame ' + tag);
+  }
+  function assertReset() {
+    assert.equal(ink.state.undoHistory.length, 0);
+    ink.undo();
+    assert.equal(ink.state.shapes.length, 0);
+    assert.equal(ink.isGestureActive() || ink.isTextEditing() || ink.hasActiveCrop(), false);
+    assert.equal(ink.state.dragStartPoint, null);
+    assert.equal(ink.state.dragStartBox, null);
+    assert.equal(ink.state.panLastClient, null);
+    assert.equal(rt.el('cropActionToolbar').hidden, true);
+    assert.deepEqual(rt.el('annotationCanvas').ink, []);
+    assert.equal(rt.el('stageViewport').children.length, 0);
+  }
+  return { rt, camera, app, ink, video, pointer, stroke, setWidth, firstFrame, assertReset };
+}
+
+test('source-pixel pen width follows the original default, then stays per stroke across modes, undo and export', async () => {
+  const { rt, camera, app, ink, stroke, pointer, setWidth, firstFrame } = await cameraFixture();
+  await camera.start();
+  await firstFrame();
+  assert.equal(rt.el('penWidth').value, '4');
+  stroke();
+  setWidth(1);
+  pointer('down');
+  setWidth(12);
+  pointer('move', 450, 350);
+  pointer('up');
+  app.enterFullscreenWorkMode();
+  ink.setCurrentColor('#0066FF');
+  stroke();
+  app.setCleanMode(true);
+  await rt.click('cleanAnnotateButton');
+  assert.deepEqual(rt.el('annotationCanvas').ink, [4, 1, 12]);
+  assert.equal(rt.el('penWidthValue').value, '12');
+  ink.clearAll();
+  ink.undo();
+  camera.generateCaptureFrame();
+  assert.deepEqual(rt.drawCalls.filter(c => c.target === rt.el('scratchCanvas')).at(-1).ink, [4, 1, 12]);
+  ink.undo();
+  assert.deepEqual(rt.el('annotationCanvas').ink, [4, 1]);
+  app.setCleanMode(false);
+  assert.equal(ink.state.currentColor, '#0066FF');
+  assert.equal(ink.state.penWidth, 12);
+  await camera.stop();
+});
+
+test('one recorder follows live, raw frozen and restored camera frames with matching ink, crop and filters', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'desklens-freeze-'));
+  const backend = createDeskLensApp({ env: {}, configPath: path.join(dir, 'settings.json'),
+    defaultOutputDir: dir, pickerSupported: false });
+  const { rt, camera, app, video, stroke, pointer, setWidth, firstFrame, assertReset } =
+    await cameraFixture({ backend, getUserMediaImpl: async () => createFakeCameraStream() });
+  await camera.start();
+  await firstFrame();
+  const stream = video.srcObject;
+  const brightness = rt.el('softwareControlsList').children[0].querySelector('input');
+  brightness.value = '120';
+  brightness.dispatchEvent({ type: 'input' });
+  setWidth(2);
+  stroke();
+  await rt.sandbox.RecordingHandler.start();
+  const recorder = rt.activeRecorder;
+  const output = recorder.stream.canvas;
+  recorder.emitChunk();
+  app.enterFullscreenWorkMode();
+  video.frameTag = 'A2';
+  await waitForState(() => output.frameTag === 'A2', 'fullscreen video advancing');
+  app.setCleanMode(true);
+  const [still] = rt.el('stageViewport').children;
+  assert.equal(still.frameTag, 'A2');
+  assert.equal(rt.drawCalls.find(c => c.target === still).filter, 'none');
+  assert.equal(rt.el('fsCaptureButton').anchor, rt.el('cleanCropButton'));
+  video.frameTag = 'B';
+  video.currentTime++;
+  rt.resizeVideoFrame(800, 600);
+  await rt.click('cleanAnnotateButton');
+  assert.equal(rt.el('stageViewport').children.length, 1);
+  assert.equal(camera.getViewTransform().sourceWidth, 1280);
+  assert.equal(video.srcObject, stream);
+  assert.equal(stream.track.stopCount, 0);
+  setWidth(9);
+  pointer('down');
+  pointer('move', 350, 350);
+  const recorded = () => rt.drawCalls.filter(c => c.target === output);
+  await waitForState(() => recorded().at(-1)?.ink?.includes(9), 'in-progress ink on recording');
+  assert.deepEqual(recorded().at(-1).ink, [2, 9]);
+  assert.equal(recorded().at(-2).el, still);
+  assert.equal(recorded().at(-2).tag, 'A2');
+  pointer('up');
+  camera.setZoom(2);
+  camera.rotate90();
+  camera.panBy(15, 25);
+  const full = camera.generateCaptureFrame();
+  assert.equal(full.exportPlan.rotationDeg, 90);
+  stroke('crop');
+  const saved = await camera.capture();
+  assert.ok(saved.saved && saved.isCropped);
+  const draws = rt.drawCalls.filter(c => c.target === rt.el('scratchCanvas'));
+  for (const call of [draws.at(-4), draws.at(-2)]) {
+    assert.equal(call.el, still);
+    assert.equal(call.tag, 'A2');
+    assert.equal(call.filter, still.style.filter);
+    assert.match(call.filter, /brightness\(120%\)/);
+  }
+  assert.deepEqual(draws.at(-1).ink, [2, 9]);
+  stroke('crop');
+  pointer('down', 400, 300);
+  app.setCleanMode(false);
+  assertReset();
+  assert.equal(still.width, 0);
+  assert.equal(video.style.opacity, '');
+  assert.equal(camera.getViewTransform().sourceWidth, 800);
+  assert.equal(video.srcObject, stream);
+  await waitForState(() => output.frameTag === 'B', 'same recorder resumed live video');
+  assert.equal(rt.recorderInstances.length, 1);
+  assert.equal(recorded().at(-1).el, video);
+  assert.equal(rt.fetchCalls.filter(c => c.url === '/api/captures' && c.opts.method === 'POST').length, 1);
+  await camera.stop();
+  await waitForState(() => !rt.sandbox.RecordingHandler.isActive(), 'recording finish');
+  assert.equal(backend.store.listCaptures({ limit: 10 }).items.length, 2);
+  assert.equal(stream.track.stopCount, 1);
+});
+
+test('picker cancellation and scan preserve the frozen camera, switching clears ink and display stays live', async () => {
+  let cancelled = true;
+  const display = createSimulatedDisplayStream();
+  const { rt, camera, app, video, ink, firstFrame, stroke, pointer, assertReset } = await cameraFixture({
+    getDisplayMediaImpl: async () => {
+      if (cancelled) throw Object.assign(new Error('cancelled'), { name: 'NotAllowedError' });
+      return display;
+    },
+  });
+  await camera.start();
+  const oldFrame = video.onloadeddata;
+  app.setCleanMode(true);
+  assert.equal(rt.el('stageViewport').children.length, 0);
+  assert.throws(() => camera.generateCaptureFrame());
+  await firstFrame();
+  const [still] = rt.el('stageViewport').children;
+  stroke();
+  stroke('crop');
+  pointer('down', 400, 300);
+  assert.equal(ink.state.dragHandle, 'MOVE');
+  await camera.detectDevices();
+  const chooseDisplay = () => rt.click(rt.el('devicePopoverList').children.find(b => b.dataset.value === 'display:screen'));
+  await chooseDisplay();
+  assert.equal(rt.el('stageViewport').children[0], still);
+  assert.equal(ink.state.shapes.length, 1);
+  assert.equal(ink.state.dragHandle, 'MOVE');
+  cancelled = false;
+  await chooseDisplay();
+  assertReset();
+  assert.equal(still.width, 0);
+  await oldFrame();
+  assert.equal(camera.state.firstFrameReady, false);
+  await firstFrame('window A');
+  video.frameTag = 'window B';
+  camera.generateCaptureFrame();
+  assert.equal(rt.el('scratchCanvas').frameTag, 'window B');
+  stroke();
+  app.setCleanMode(false);
+  assert.equal(ink.state.shapes.length, 1);
+  display.track.triggerEnded();
+  await waitForState(() => camera.state.connectionStatus === 'idle', 'display stopped');
+  assertReset();
+});
+
+test('20 camera cycles release snapshots, tracks, gestures and history on stop, ended, error and pagehide', async () => {
+  const { rt, camera, app, video, ink, firstFrame, setWidth, stroke, pointer, assertReset } = await cameraFixture();
+  setWidth(8);
+  ink.setCurrentColor('#E11D48');
+  for (let i = 0; i < 20; ++i) {
+    await camera.start();
+    await firstFrame(i);
+    const { track } = video.srcObject;
+    app.setCleanMode(true);
+    const [first] = rt.el('stageViewport').children;
+    assert.equal(first.frameTag, i);
+    video.frameTag = i + 100;
+    stroke();
+    app.setCleanMode(false);
+    assertReset();
+    assert.equal(first.width, 0);
+    assert.equal(track.stopCount, 0);
+    app.setCleanMode(true);
+    const [still] = rt.el('stageViewport').children;
+    assert.equal(still.frameTag, i + 100);
+    stroke();
+    assert.equal(ink.state.shapes[0].width, 8);
+    assert.equal(ink.state.shapes[0].color, '#E11D48');
+    ink.selectTool(['pen', 'pan', 'crop', 'text'][i % 4], { toggle: false });
+    pointer('down');
+    rt.el('textEditorInput').value = 'stale';
+    const late = video.onloadeddata;
+    if (i % 4 === 0) await camera.stop();
+    if (i % 4 === 1) track.triggerEnded();
+    if (i % 4 === 2) video.onerror();
+    if (i % 4 === 3) rt.sandbox.dispatchEvent({ type: 'pagehide' });
+    await waitForState(() => !camera.state.currentDeviceType, 'source teardown ' + i);
+    await late();
+    pointer('up');
+    assert.equal(rt.el('textEditorInput').value, '');
+    rt.el('textConfirmBtn').dispatchEvent({ type: 'click' });
+    assertReset();
+    assert.equal(still.width, 0);
+    assert.equal(track.stopCount, 1);
+    assert.equal(track.listenerCount, 0);
+    assert.equal(video.srcObject, null);
+    app.setCleanMode(false);
+  }
+});
+
+test('switching into Native during presentation freezes its first decoded frame and keeps MJPEG flowing until EOF', async () => {
+  let transport;
+  const body = new ReadableStream({ start(controller) { transport = controller; } });
+  const { rt, camera, app, stroke, firstFrame, assertReset } = await cameraFixture({
+    systemDevices: [{ index: 1, label: 'Native fixture' }],
+    customFetch: async url => {
+      if (url === '/api/native-preview/start') return { ok: true, json: async () => ({ sessionId: 'fixture' }) };
+      if (url.startsWith('/api/native-preview/stream')) return { ok: true, body };
+    },
+  });
+  const image = rt.el('nativePreview');
+  async function deliver(tag, width) {
+    transport.enqueue(formatMjpegPart(SAMPLE_JPEG));
+    await waitForState(() => camera.state.nativeFrameLoading, 'MJPEG frame ' + tag);
+    Object.assign(image, { naturalWidth: width, naturalHeight: 720, frameTag: tag });
+    image.onload();
+  }
+  rt.el('deviceSelect').value = 'webrtc:usb-1';
+  camera.selectSource();
+  await camera.start();
+  await firstFrame();
+  app.setCleanMode(true);
+  stroke();
+  const [old] = rt.el('stageViewport').children;
+  rt.el('deviceSelect').value = 'native:1';
+  camera.selectSource();
+  await camera.start();
+  assertReset();
+  assert.equal(old.width, 0);
+  assert.equal(camera.state.firstFrameReady, false);
+  await deliver('native A', 1280);
+  const [still] = rt.el('stageViewport').children;
+  assert.equal(still.frameTag, 'native A');
+  await deliver('native B', 960);
+  assert.equal(camera.state.nativeFrameSeq, 2);
+  assert.equal(camera.getViewTransform().sourceWidth, 1280);
+  camera.generateCaptureFrame();
+  assert.equal(rt.el('scratchCanvas').frameTag, 'native A');
+  app.setCleanMode(false);
+  assert.equal(camera.getViewTransform().sourceWidth, 960);
+  camera.generateCaptureFrame();
+  assert.equal(rt.el('scratchCanvas').frameTag, 'native B');
+  assert.equal(camera.state.nativeSessionId, 'fixture');
+  app.setCleanMode(true);
+  stroke();
+  transport.close();
+  await waitForState(() => camera.state.connectionStatus === 'disconnected', 'native EOF');
+  assertReset();
+  assert.equal(camera.state.nativeObjectUrl, '');
+  assert.equal(rt.fetchCalls.filter(c => c.url === '/api/native-preview/stop').length, 1);
+});
+
+test('late save of a presentation crop cannot clear a new live selection', async () => {
+  let acknowledge;
+  const { rt, app, camera, ink, firstFrame, stroke } = await cameraFixture({
+    customFetch: async (url, opts) => {
+      if (url === '/api/captures' && opts.method === 'POST') {
+        return new Promise(resolve => { acknowledge = resolve; });
+      }
+    },
+  });
+  await camera.start();
+  await firstFrame();
+  app.setCleanMode(true);
+  stroke();
+  stroke('crop');
+  const saving = camera.capture();
+  assert.equal(typeof acknowledge, 'function');
+  app.setCleanMode(false);
+  stroke('crop');
+  const next = ink.state.cropBox;
+  assert.ok(next);
+  acknowledge({ ok: true, json: async () => ({ imagePath: 'fixture.jpg', imageUrl: '/captures/fixture.jpg' }) });
+  assert.equal((await saving).saved, true);
+  assert.equal(ink.state.cropBox, next);
+  assert.equal(rt.el('cropActionToolbar').hidden, false);
+  await camera.stop();
 });

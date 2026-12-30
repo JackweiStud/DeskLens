@@ -168,6 +168,8 @@
     const anchor = mode === 'fullscreen' ? UI.elements.fsSelectCopyButton
       : mode === 'clean' ? UI.elements.cleanCropButton : UI.elements.selectCopyButton;
     if (UI.elements.recordControls) anchor.after(UI.elements.recordControls);
+    const captureAnchor = mode === 'clean' ? UI.elements.cleanCropButton : UI.elements.fsSelectCopyButton;
+    if (UI.elements.fsCaptureButton) captureAnchor?.before(UI.elements.fsCaptureButton);
     document.body.classList.toggle('fullscreen-work-mode', mode === 'fullscreen');
     document.body.classList.toggle('clean-mode', mode === 'clean');
     document.body.classList.toggle('clean-annotating', mode === 'clean' && cleanAnnotating);
@@ -190,7 +192,7 @@
 
     // Fullscreen work & clean/presentation both use full-bleed cover; normal uses contain
     if (root.CameraHandler) {
-      root.CameraHandler.setFitMode(mode === 'normal' ? 'contain' : 'cover');
+      root.CameraHandler.setViewMode(mode);
     }
 
     requestAnimationFrame(() => {
@@ -598,7 +600,7 @@
       });
     }
 
-    // Global keyboard shortcuts (safe Esc NEVER clears annotations!)
+    // Cancel active edits before leaving presentation or fullscreen.
     document.addEventListener('keydown', (e) => {
       // Recall presentation bottom bar on keyboard navigation in clean mode
       if (mode === 'clean' && (e.key === 'Tab' || e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
