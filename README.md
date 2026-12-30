@@ -2,71 +2,70 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-DeskLens turns any USB webcam or old iPhone (Continuity Camera) into a local, zero-dependency, zero-API-key document camera and region-crop stage for live vision AI tutoring. Works with Grok Bot, ChatGPT, Gemini Live, Doubao, and similar tools. 100% offline.
+**Let AI see what you mean.**
 
-## Before / After
+Equations on paper, handwritten notes, and information on your screen. No more moving them back and forth between tools.
 
-| Before | After |
-| --- | --- |
-| Photograph a page, transfer the file, crop in another app, then paste into a vision chat | Open DeskLens, frame the page, crop the region, paste with `⌘V` |
-| Cloud OCR or grading tools that need accounts and API keys | Local JPG + JSON archive, no keys, no upload |
-| Separate camera apps that fight screen sharing | Clean projection mode for live tutoring and short demos |
+DeskLens brings your camera, windows, and screen into one visual workspace. Annotate what matters, select and copy it into AI, or record the view and your explanation to preserve your thinking.
 
-## 60-second Quick Start
+Your records stay in the local folder you choose. You decide what to share with AI, and when.
 
-1. Clone and enter the repo:
+**Turn today’s thinking into knowledge you can reuse tomorrow.**
+
+![DeskLens demo: mark a paper problem, select and copy it, freeze a camera view, then record a window](docs/assets/desklens-demo.gif)
+
+[Watch or download the 19-second MP4 demo](docs/assets/desklens-demo.mp4) · Actual DeskLens UI with synthetic paper/window sources and a simulated clipboard target.
+
+## What you can do
+
+- **Bring your view in.** Use a USB camera, compatible iPhone Continuity Camera, or a browser-selected screen, window, or tab. One active source at a time.
+- **Explain visually.** Draw with adjustable pen width, rectangles, circles and text; erase, undo, zoom, pan, rotate and adjust image quality. Presentation mode freezes a camera view so you can annotate without moving the paper. Screen/window sources remain live.
+- **Capture and share.** Save a full view or selected region and copy the image to the clipboard. Paste into any app that accepts images. Reopen recent captures or copy them directly.
+- **Preserve the explanation.** Record the current view and annotations with an optional microphone (off by default). The local WebM file is written progressively, not buffered as one large browser blob.
+- Work in normal, fullscreen or clean presentation mode; choose English or Simplified Chinese in Settings.
+
+## Get started
+
+**Requirements:** Node.js 20+, a compatible desktop browser (Chrome recommended), and a camera or supported screen-sharing API. FFmpeg on macOS is required for native camera access when WebRTC is unavailable, including compatible iPhone Desk View. No npm packages, AI account, or API key are required.
 
 ```bash
-git clone https://github.com/JackweiStud/DeskLens.git && cd DeskLens
-```
-
-2. Start the local server (Node.js 20+; no `npm install`):
-
-```bash
+git clone https://github.com/JackweiStud/DeskLens.git
+cd DeskLens
 npm start
 ```
 
-3. Allow the camera, crop the region you want, then paste with `⌘V` into any vision AI.
+Open `http://localhost:8731` if the browser does not open automatically. Choose a camera, or **Screen / Window**, then Start. Grant the requested browser/OS permissions and select the source. If Continuity Camera is not discovered wirelessly, try a cable.
 
-The UI defaults to `http://localhost:8731`. Captures land in `captures/` next to the repo.
+1. Annotate what matters; click the stroke-width icon to adjust the pen.
+2. Click **Select & copy**, drag a region and confirm, or **Capture** for the current view.
+3. Paste into ChatGPT or another image-capable app. For a video, click **Record**, optionally enable the microphone, then Stop.
 
-## Core features
+**Settings → Save folder** changes the archive location to an existing writable folder. Default: `captures/`. The environment override `DESKLENS_OUTPUT_DIR` (legacy: `CAMERA_CAPTURE_OUTPUT_DIR`) takes precedence. Screenshots are JPG with JSON metadata, recordings WebM with JSON metadata. Open images/videos from History. Shortcut: `P` toggles Presentation, Esc cancels current operations or exits modes, `⌘/Ctrl+S` captures.
 
-- USB webcams and iPhone Continuity Camera (browser WebRTC first, optional macOS AVFoundation/ffmpeg fallback)
-- Bilingual **EN / 中文** UI with one-click switching and `localStorage` persistence
-- Clean projection mode (`P`, `Esc` to exit) that hides side panels and logs
-- Real-time annotation: rectangle, circle, pen, eraser, and text
-- Region crop that saves a JPG and copies the image to the clipboard
-- Hardware/software image controls plus overexposure / underexposure warnings
-- Local `JPG + JSON` archive grouped by date
+## Local by design
 
-## Output format
+DeskLens binds its server to loopback and does not upload your captures or call AI services. Screen sharing is user-selected; the browser handles permissions, and stopping sharing releases the source. The microphone is opt-in. When you paste into a cloud AI app, that service handles your content according to its own settings. No automatic screenshots are saved when exiting a frozen presentation, and stopped sources clear transient annotations without deleting archived files.
 
-Each capture writes a pair of files:
+## Measured resource use
 
-```text
-captures/YYYY-MM-DD/YYYYMMDD-HHMMSS-<device>-001.jpg
-captures/YYYY-MM-DD/YYYYMMDD-HHMMSS-<device>-001.json
-```
+Development measurements on one Apple Silicon Mac; synthetic moving camera video through real Chrome and FFmpeg, not guarantees for every device or final release benchmark. RSS sums process trees (including the browser and potentially shared memory), not DeskLens-only memory.
 
-The JSON sidecar includes `status: "unprocessed"` for downstream tools. Date folders and timestamps use the machine's local timezone.
+| Scenario | Observed |
+| --- | --- |
+| 720p, 30 min preview (v1.1 baseline) | Mean 19.89 fps; CPU ~44% of one logical core; median total RSS ~522 MiB |
+| 720p, 60 min recording + synthetic audio (v1.2 baseline) | 759 MB; preview 19.89 fps; output 15.22 fps; mean CPU ~65% of one core; median total RSS ~1,101 MiB, first/last 5-minute medians ~1,220/1,094 MiB |
+| Real browser-window recording (v1.3 user acceptance) | 26.51 s, 3840×1662, 4.87 MB, VP8/Opus |
 
-Override the output directory with `DESKLENS_OUTPUT_DIR`. `CAMERA_CAPTURE_OUTPUT_DIR` remains a backward-compatible alias.
+These runs showed no sustained memory increase during the hour. Size and frame rate depend on source content, resolution, browser and hardware. Camera capabilities and wireless Continuity Camera vary by device. WebM is efficient for local browser recording; some players may not show the total duration from the container itself (history stores measured duration), and MP4 export is not included. Use a browser or WebM-capable player.
 
-```bash
-DESKLENS_OUTPUT_DIR=/absolute/path/to/captures npm start
-```
+## Scope
 
-## Non-goals
+DeskLens is a local visual bridge to AI, not an OCR tool, automatic grader, AI integration, video editor or multi-source streaming studio.
 
-DeskLens does not do OCR, auto-grading, cloud sync, or built-in API keys. It is a local camera stage: capture, annotate, crop, paste.
-
-## Tests
+## Development
 
 ```bash
 npm test
 ```
 
-## License
-
-MIT. See [LICENSE](LICENSE).
+MIT · [LICENSE](LICENSE)
