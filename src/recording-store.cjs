@@ -59,7 +59,7 @@ function createRecordingStore(store, now, { idleMs = 30000 } = {}) {
     const relative = day + '/' + formatTimestamp(date) + suffix;
     const output = store.getOutputDir();
     const meta = {
-      started_at: formatLocalIso(date), source: 'recording', width, height, microphone,
+      started_at: formatLocalIso(date), source: 'recording', status: 'unprocessed', width, height, microphone,
       device_label: typeof deviceLabel === 'string' ? deviceLabel.slice(0, 512) : '',
     };
     if (typeof sourceType === 'string' && ALLOWED_SOURCE_TYPES.has(sourceType)) {
@@ -158,7 +158,7 @@ function createRecordingStore(store, now, { idleMs = 30000 } = {}) {
       if (await fs.realpath(s.root) !== s.root) throw error(409, 'Archive folder changed.');
       await fs.mkdir(path.join(s.root, formatDateDir(completed)), { recursive: true });
       const meta = {
-        ...s.meta, captured_at: formatLocalIso(completed), bytes, chunks, durationMs,
+        ...s.meta, captured_at: formatLocalIso(completed), bytes, durationMs,
         thumbnail: safeThumbnail(thumbnail),
       };
       const target = resolveSafeCapturePath(s.root, relative, { mustExist: false });
@@ -187,7 +187,15 @@ function createRecordingStore(store, now, { idleMs = 30000 } = {}) {
     return { aborted: true };
   }
 
-  return { start, append, finish, abort, close: () => Promise.all([...sessions.values()].map(discard)) };
+  return {
+    start,
+    append,
+    finish,
+    abort,
+    getActiveCount: () => sessions.size,
+    hasActive: () => sessions.size > 0,
+    close: () => Promise.all([...sessions.values()].map(discard)),
+  };
 }
 
 module.exports = { createRecordingStore };

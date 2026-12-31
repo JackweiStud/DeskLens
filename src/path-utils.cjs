@@ -131,6 +131,46 @@ function lstatSafe(targetPath) {
   }
 }
 
+function inspectSafeSiblingFile(realDateDir, fileName, { maxBytes = null } = {}) {
+  if (typeof realDateDir !== 'string' || !realDateDir) {
+    return { status: 'unsafe', reason: 'invalid_dir', path: null, stat: null };
+  }
+  if (
+    typeof fileName !== 'string'
+    || fileName.length === 0
+    || fileName.includes('/')
+    || fileName.includes('\\')
+    || fileName.includes('\0')
+    || fileName === '.'
+    || fileName === '..'
+  ) {
+    return { status: 'unsafe', reason: 'invalid_filename', path: null, stat: null };
+  }
+
+  const candidate = path.join(realDateDir, fileName);
+  let stat;
+  try {
+    stat = fs.lstatSync(candidate);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return { status: 'missing', reason: 'enoent', path: candidate, stat: null };
+    }
+    return { status: 'unsafe', reason: err && err.code ? err.code : 'lstat_failed', path: candidate, stat: null };
+  }
+
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return { status: 'unsafe', reason: 'symlink_or_not_file', path: candidate, stat };
+  }
+  if (typeof maxBytes === 'number' && maxBytes >= 0 && stat.size > maxBytes) {
+    return { status: 'unsafe', reason: 'too_large', path: candidate, stat };
+  }
+  const realCandidate = realpathSafe(candidate);
+  if (!realCandidate || !isInsideRoot(realDateDir, realCandidate)) {
+    return { status: 'unsafe', reason: 'outside_dir', path: candidate, stat };
+  }
+  return { status: 'ok', reason: 'ok', path: realCandidate, stat };
+}
+
 /**
  * Resolves a requested capture image path strictly inside `rootDir`:
  * - Rejects traversal, null bytes, non-date folders, unexpected filenames, and symlinks
@@ -219,35 +259,34 @@ function resolveSafeCapturePath(rootDir, requestPath, { mustExist = true } = {})
     if (!realImagePath || !isInsideRoot(realDateDir, realImagePath)) return null;
 
     const baseName = path.parse(fileName).name;
-    const metaCandidate = path.join(realDateDir, `${baseName}.json`);
-    let safeMetaPath = null;
-    const metaLstat = lstatSafe(metaCandidate);
-    if (metaLstat && !metaLstat.isSymbolicLink() && metaLstat.isFile()) {
-      const realMetaPath = realpathSafe(metaCandidate);
-      if (realMetaPath && isInsideRoot(realDateDir, realMetaPath)) {
-        safeMetaPath = realMetaPath;
-      }
-    }
+    const metaCheck = inspectSafeSiblingFile(realDateDir, `${baseName}.json`);
+    const safeMetaPath = metaCheck.status === 'ok' ? metaCheck.path : null;
 
     return {
       rootDir: realRoot,
+      realDateDir,
       dateDir,
       fileName,
+      baseName,
       relativeImagePath: `${dateDir}/${fileName}`,
       imagePath: realImagePath,
       metaPath: safeMetaPath,
+      metaStatus: metaCheck.status,
       stat: imageLstat,
     };
   }
 
   if (imageLstat && (imageLstat.isSymbolicLink() || !imageLstat.isFile())) return null;
+  const baseName = path.parse(fileName).name;
   return {
     rootDir: realRoot,
+    realDateDir,
     dateDir,
     fileName,
+    baseName,
     relativeImagePath: `${dateDir}/${fileName}`,
     imagePath,
-    metaPath: path.join(realDateDir, `${path.parse(fileName).name}.json`),
+    metaPath: path.join(realDateDir, `${baseName}.json`),
     stat: imageLstat,
   };
 }
@@ -255,6 +294,7 @@ function resolveSafeCapturePath(rootDir, requestPath, { mustExist = true } = {})
 module.exports = {
   DATE_DIR_RE,
   CAPTURE_IMAGE_NAME_RE,
+  RECORDING_NAME_RE,
   CAPTURE_META_NAME_RE,
   isInsideRoot,
   safeJoin,
@@ -266,5 +306,6 @@ module.exports = {
   isExpectedCaptureMetaName,
   realpathSafe,
   lstatSafe,
+  inspectSafeSiblingFile,
   resolveSafeCapturePath,
 };

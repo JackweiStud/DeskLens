@@ -53,7 +53,7 @@ test('saves a USB camera capture as a dated JPG plus matching JSON metadata', as
   assert.equal(meta.device_label, 'USB Camera');
   assert.equal(meta.width, 1920);
   assert.equal(meta.height, 1080);
-  assert.equal(meta.stage, 'raw_scan');
+  assert.equal('stage' in meta, false);
   assert.equal(meta.status, 'unprocessed');
   assert.equal(meta.subject, 'english');
   assert.equal(meta.difficulty, 'hard');
@@ -61,6 +61,24 @@ test('saves a USB camera capture as a dated JPG plus matching JSON metadata', as
   assert.deepEqual(meta.quality, { exposure: 'ok', brightness: 132 });
   assert.match(meta.captured_at, /[+-]\d{2}:\d{2}$/);
   assert.equal(dateDir, `${fixedDate.getFullYear()}-${pad(fixedDate.getMonth() + 1)}-${pad(fixedDate.getDate())}`);
+
+  const defaultResult = await store.saveCapture({
+    imageBuffer: jpegBytes,
+    mimeType: 'image/jpeg',
+    deviceLabel: 'USB Camera',
+    width: 1920,
+    height: 1080,
+    subject: 'none',
+    difficulty: 'none',
+    notes: '',
+  });
+  const defaultMeta = JSON.parse(fs.readFileSync(defaultResult.metaPath, 'utf8'));
+  assert.equal('stage' in defaultMeta, false);
+  assert.equal('subject' in defaultMeta, false);
+  assert.equal('difficulty' in defaultMeta, false);
+  assert.equal('notes' in defaultMeta, false);
+  assert.equal('quality' in defaultMeta, false);
+  assert.equal(defaultMeta.status, 'unprocessed');
 });
 
 test('parses ffmpeg/AVFoundation video device lists', () => {

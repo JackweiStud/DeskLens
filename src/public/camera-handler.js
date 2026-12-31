@@ -66,8 +66,131 @@
   let activeChoice = null;
   let presenting = false;
   let frozenFrame = null;
-  let displayRequestSeq = 0;
   let activeDisplayRequest = null;
+
+  const LEASE_HEARTBEAT_MS = 5000;
+  const LEASE_PREFIX = 'desklens:lease:v1:';
+  // A document owns its identity. sessionStorage can be cloned by window.open.
+  const leaseClientId = root.crypto?.randomUUID ? `tab-${root.crypto.randomUUID()}` : null;
+  const leaseKey = LEASE_PREFIX + leaseClientId;
+  let leaseGeneration = 0;
+  let leaseOwner = null;
+  let leaseSourceType = 'unknown';
+  const ownedTracks = new Set();
+  let pendingMedia = 0;
+
+  async function postLifecycleLeasePayload(payload, keepalive = false) {
+    try {
+      const response = await fetch('/api/lifecycle/lease', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        keepalive,
+        signal: root.AbortSignal?.timeout?.(30000),
+      });
+      const data = await response.json();
+      if (!response.ok || data?.ok !== true || data.ignored !== false) {
+        return { ok: false, error: data?.error || 'Lifecycle lease rejected' };
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message || 'Lifecycle lease request failed' };
+    }
+  }
+
+  async function sendIdle(key, generation, sourceType = 'unknown') {
+    const result = await postLifecycleLeasePayload({
+      clientId: key.slice(LEASE_PREFIX.length), generation, state: 'idle', sourceType,
+    }, true);
+    // A queued beacon is not an ACK. A late ACK cannot clear a newer reservation.
+    if (result.ok && localStorage.getItem(key) === String(generation)) {
+      localStorage.removeItem(key);
+    }
+  }
+
+  function recoverAbandonedLeases() {
+    if (!navigator.locks?.request) return;
+    try {
+      const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i));
+      for (const key of keys) {
+        if (!key?.startsWith(LEASE_PREFIX) || key === leaseKey) continue;
+        if (!/^tab-[0-9a-f-]{36}$/i.test(key.slice(LEASE_PREFIX.length))) continue;
+        // No waiting behind live owners, no inference from elapsed time or missing heartbeats.
+        navigator.locks.request(key, { mode: 'exclusive', ifAvailable: true }, async (lock) => {
+          if (!lock) return;
+          const generation = Number(localStorage.getItem(key));
+          if (Number.isSafeInteger(generation) && generation > 0) await sendIdle(key, generation);
+        }).catch(err => console.warn('Lease recovery unavailable', err));
+      }
+    } catch (err) {
+      console.warn('Lease registry unavailable', err);
+    }
+  }
+  recoverAbandonedLeases();
+
+  function acquireLease() {
+    const owner = { timer: null, idleRequested: false, registered: false };
+    const held = new Promise(resolve => { owner.unlock = resolve; });
+    owner.ready = new Promise((resolve, reject) => {
+      navigator.locks.request(leaseKey, { mode: 'exclusive' }, lock => {
+        if (!lock) throw new Error('Lifecycle lock unavailable');
+        resolve();
+        return held;
+      }).catch(reject);
+    });
+    return owner;
+  }
+
+  function releaseIfStopped() {
+    const owner = leaseOwner;
+    if (!owner?.idleRequested || pendingMedia || ownedTracks.size) return;
+    leaseOwner = null;
+    clearInterval(owner.timer);
+    if (owner.registered) {
+      void sendIdle(leaseKey, ++leaseGeneration, leaseSourceType)
+        .catch(err => console.warn('Lease cleanup unavailable', err));
+    }
+    leaseSourceType = 'unknown';
+    owner.unlock();
+  }
+
+  async function reportLifecycleLease(nextState, sourceType) {
+    if (nextState === 'idle') {
+      if (leaseOwner) leaseOwner.idleRequested = true;
+      releaseIfStopped();
+      return;
+    }
+    if (!leaseClientId || !navigator.locks?.request) {
+      return { ok: false, error: 'Lifecycle lock unavailable' };
+    }
+    const owner = leaseOwner ||= acquireLease();
+    owner.idleRequested = false;
+    try {
+      await owner.ready;
+      if (owner !== leaseOwner || owner.idleRequested) return { ok: false };
+      // Persist the next idle tombstone BEFORE this generation can reach the server.
+      localStorage.setItem(leaseKey, String(leaseGeneration + 2));
+      owner.registered = true;
+      leaseSourceType = sourceType;
+      owner.payload = {
+        clientId: leaseClientId, generation: ++leaseGeneration, state: nextState, sourceType,
+      };
+      if (!owner.timer) {
+        owner.timer = setInterval(() => {
+          if (owner !== leaseOwner) return;
+          if (owner.idleRequested) {
+            ownedTracks.forEach(stopOwnedTrack);
+            releaseIfStopped();
+          }
+          if (owner === leaseOwner) void postLifecycleLeasePayload(owner.payload);
+        }, LEASE_HEARTBEAT_MS);
+        owner.timer.unref?.();
+      }
+      return postLifecycleLeasePayload(owner.payload);
+    } catch (err) {
+      return { ok: false, error: err.message || 'Lifecycle lease unavailable' };
+    }
+  }
 
   function supportsDisplayMedia() {
     return typeof navigator !== 'undefined'
@@ -127,10 +250,7 @@
   function cancelPendingDisplayRequest() {
     const pending = activeDisplayRequest;
     activeDisplayRequest = null;
-    displayRequestSeq += 1;
-    if (pending?.abortController) {
-      try { pending.abortController.abort(); } catch (_) {}
-    }
+    pending?.abort();
   }
 
   function makeAbortError() {
@@ -229,11 +349,32 @@
     });
   }
 
+  function stopOwnedTrack(track) {
+    if (!ownedTracks.has(track)) return;
+    try { track.stop(); } catch (err) { console.warn('Media track stop failed', err); }
+    if (track.readyState === 'ended') ownedTracks.delete(track);
+  }
+
   function stopMediaStreamTracks(stream) {
-    if (!stream || typeof stream.getTracks !== 'function') return;
-    stream.getTracks().forEach((track) => {
-      try { track.stop(); } catch (_) {}
+    stream.getTracks().forEach(stopOwnedTrack);
+    releaseIfStopped();
+  }
+
+  // Native media promises cannot be aborted. Account for them even after the UI stops
+  // waiting, and register every track before yielding to transition or ACK handling.
+  function requestMedia(promise, signal) {
+    pendingMedia += 1;
+    const result = Promise.resolve(promise).then(stream => {
+      for (const track of stream.getTracks()) ownedTracks.add(track);
+      const stop = () => stopMediaStreamTracks(stream);
+      if (signal.aborted) stop();
+      else signal.addEventListener('abort', stop, { once: true });
+      return stream;
+    }).finally(() => {
+      pendingMedia -= 1;
+      releaseIfStopped();
     });
+    return raceWithAbort(result, signal);
   }
 
   function sendStopNativeSession(sessionId, { useBeacon = false } = {}) {
@@ -1075,11 +1216,16 @@
 
   function handleDisplayFailure(message, { hadActiveSource = false } = {}) {
     if (hadActiveSource && state.currentDeviceType) {
+      reportLifecycleLease(
+        state.connectionStatus === 'live' ? 'live' : 'connecting',
+        state.currentDeviceType
+      );
       restoreSelectToChoice(activeChoice);
       UI.log(message, 'warn');
       UI.showToast(message, 'error');
       return;
     }
+    reportLifecycleLease('idle', 'display');
     setConnectionStatus('idle', { firstFrameReady: false });
     UI.setStatus(message, 'warn');
     UI.showToast(message, 'error');
@@ -1093,56 +1239,79 @@
       return Promise.resolve();
     }
 
+    if (!leaseClientId || !navigator.locks?.request) {
+      handleDisplayFailure(UI.t('status.displayFailed', { message: 'Lifecycle lock unavailable' }), { hadActiveSource });
+      return Promise.resolve();
+    }
+
     // Cancel any previous pending display picker request without disrupting an active live source.
     cancelPendingDisplayRequest();
-    const reqId = displayRequestSeq;
     const reqAbort = createAbortControllerSafe();
-    activeDisplayRequest = { id: reqId, abortController: reqAbort };
+    activeDisplayRequest = reqAbort;
+
+    // Start acquiring the lock now, without awaiting it in the user gesture.
+    void reportLifecycleLease('reserving', 'display');
 
     // Must be called synchronously inside the user gesture stack with audio: false.
     let rawDisplayPromise;
     try {
       rawDisplayPromise = navigator.mediaDevices.getDisplayMedia(buildDisplayMediaOptions());
     } catch (err) {
-      if (activeDisplayRequest?.id === reqId) activeDisplayRequest = null;
+      if (activeDisplayRequest === reqAbort) activeDisplayRequest = null;
       handleDisplayFailure(describeDisplayFailure(err), { hadActiveSource });
       return Promise.resolve();
     }
 
-    return raceWithAbort(
-      Promise.resolve(rawDisplayPromise),
-      reqAbort.signal,
-      (lateStream) => stopMediaStreamTracks(lateStream)
-    ).then((stream) => {
-      if (activeDisplayRequest?.id === reqId) activeDisplayRequest = null;
-      if (reqId !== displayRequestSeq || reqAbort.signal.aborted || isSourceSwitchLocked()) {
-        stopMediaStreamTracks(stream);
+    return requestMedia(rawDisplayPromise, reqAbort.signal).then((stream) => {
+      if (reqAbort.signal.aborted) return;
+      if (isSourceSwitchLocked()) {
+        cancelPendingDisplayRequest();
+        if (!state.currentDeviceType) reportLifecycleLease('idle', 'display');
         return;
       }
 
       const tracks = typeof stream?.getVideoTracks === 'function' ? stream.getVideoTracks() : [];
       const [track] = tracks;
       if (!track || track.readyState === 'ended') {
-        stopMediaStreamTracks(stream);
+        cancelPendingDisplayRequest();
         handleDisplayFailure(UI.t('status.displayFailed', { message: 'No video track available' }), {
           hadActiveSource: Boolean(state.currentDeviceType),
         });
         return;
       }
 
+      // An accepted picker also supersedes an earlier camera waiting for its ACK.
+      if (state.connectionStatus === 'connecting') activeAbortController?.abort();
       return enqueueTransition(async () => {
-        if (reqId !== displayRequestSeq || reqAbort.signal.aborted || isSourceSwitchLocked()) {
-          stopMediaStreamTracks(stream);
+        if (reqAbort.signal.aborted) return;
+        if (isSourceSwitchLocked()) {
+          cancelPendingDisplayRequest();
+          if (!state.currentDeviceType) reportLifecycleLease('idle', 'display');
           return;
         }
 
         const gen = bumpGeneration({ keepDisplayRequest: true });
-        const sessionAbort = createAbortControllerSafe();
-        activeAbortController = sessionAbort;
-
-        teardownActiveSession({ silent: true, preserveStatus: true, nextStatus: 'connecting' });
-        if (gen !== state.sessionGeneration || sessionAbort.signal.aborted) {
-          stopMediaStreamTracks(stream);
+        activeAbortController = reqAbort;
+        teardownActiveSession({ silent: true, preserveStatus: true, nextStatus: 'connecting', keepLease: true });
+        if (reqAbort.signal.aborted) return;
+        // Stop and source switches synchronously abort the candidate, even if the
+        // server is still waiting for FFmpeg to exit. No late ACK can reattach it.
+        const onCandidateEnded = () => {
+          if (!reqAbort.signal.aborted) stop({ silent: true });
+        };
+        track.addEventListener('ended', onCandidateEnded);
+        let leaseAck;
+        try {
+          leaseAck = await raceWithAbort(reportLifecycleLease('connecting', 'display'), reqAbort.signal);
+        } finally {
+          track.removeEventListener('ended', onCandidateEnded);
+        }
+        if (reqAbort.signal.aborted || gen !== state.sessionGeneration) return;
+        if (!leaseAck.ok || track.readyState === 'ended' || isSourceSwitchLocked()) {
+          handleSessionError(
+            UI.t('status.displayFailed', { message: leaseAck.error || 'Display source unavailable' }),
+            gen
+          );
           return;
         }
 
@@ -1150,6 +1319,7 @@
         const surface = normalizeDisplaySurface(settings.displaySurface);
         const surfaceLabel = getDisplaySurfaceLabel(surface);
 
+        activeDisplayRequest = null;
         state.stream = stream;
         state.activeTrack = track;
         state.currentDeviceType = 'display';
@@ -1225,6 +1395,7 @@
           // Display sources use software quality adjustments only (never hardware camera controls).
           renderAdjustmentPanels(null);
           setConnectionStatus('live', { firstFrameReady: true });
+          reportLifecycleLease('live', 'display');
           applyViewTransform();
           UI.setStatus(UI.t('status.displayStarted', { label: state.currentDeviceLabel }), 'ok');
         };
@@ -1250,9 +1421,13 @@
           handleSessionError(UI.t('status.noFrame', { label: state.currentDeviceLabel }), gen);
         };
       });
-    }, (err) => {
-      if (activeDisplayRequest?.id === reqId) activeDisplayRequest = null;
-      if (reqId !== displayRequestSeq || reqAbort.signal.aborted) return;
+    }).catch((err) => {
+      if (reqAbort.signal.aborted) return;
+      if (activeDisplayRequest !== reqAbort) {
+        handleSessionError(describeDisplayFailure(err));
+        return;
+      }
+      cancelPendingDisplayRequest();
       handleDisplayFailure(describeDisplayFailure(err), {
         hadActiveSource: Boolean(state.currentDeviceType),
       });
@@ -1279,7 +1454,7 @@
 
     return enqueueTransition(async () => {
       if (gen !== state.sessionGeneration) return;
-      teardownActiveSession({ silent: true, preserveStatus: true, nextStatus: 'idle' });
+      teardownActiveSession({ silent: true, preserveStatus: true, nextStatus: 'idle', keepLease: true });
       if (gen !== state.sessionGeneration) return;
 
       const currentSelect = UI.elements.deviceSelect;
@@ -1292,6 +1467,7 @@
       }
       const selectedOption = currentSelect?.selectedOptions?.[0];
       if (!selectedOption?.value) {
+        reportLifecycleLease('idle', 'unknown');
         setConnectionStatus('idle');
         const message = UI.t(
           choice
@@ -1306,6 +1482,7 @@
       }
 
       if (selectedOption.value === DISPLAY_OPTION_VALUE || selectedOption.dataset?.type === 'display') {
+        reportLifecycleLease('idle', 'display');
         setConnectionStatus('idle');
         return;
       }
@@ -1327,6 +1504,7 @@
         state.currentDeviceId = value.replace('webrtc:', '');
         await startWebRTC(state.currentDeviceId, gen, abortController.signal);
       } else if (value.startsWith('native:')) {
+        reportLifecycleLease('idle', 'unknown');
         state.currentDeviceType = 'native';
         state.currentDeviceId = value.replace('native:', '');
         await startNativePreview(Number(state.currentDeviceId), gen, abortController.signal);
@@ -1339,6 +1517,11 @@
     setConnectionStatus('connecting', { firstFrameReady: false });
     UI.setStatus(UI.t('status.webrtcConnecting', { label: state.currentDeviceLabel }));
     try {
+      const leaseAck = await raceWithAbort(reportLifecycleLease('connecting', 'webrtc'), signal);
+      if (gen !== state.sessionGeneration || signal.aborted) return;
+      if (!leaseAck.ok) {
+        throw new Error(leaseAck.error || 'Failed to reserve capture lifecycle lease');
+      }
       const constraints = {
         video: {
           deviceId: deviceId ? { exact: deviceId } : undefined,
@@ -1347,11 +1530,7 @@
         audio: false,
       };
 
-      const stream = await raceWithAbort(
-        navigator.mediaDevices.getUserMedia(constraints),
-        signal,
-        (lateStream) => stopMediaStreamTracks(lateStream)
-      );
+      const stream = await requestMedia(navigator.mediaDevices.getUserMedia(constraints), signal);
 
       if (gen !== state.sessionGeneration || signal.aborted) {
         stopMediaStreamTracks(stream);
@@ -1412,6 +1591,7 @@
         updateActualResolution();
         renderAdjustmentPanels(track);
         setConnectionStatus('live', { firstFrameReady: true });
+        reportLifecycleLease('live', 'webrtc');
         applyViewTransform();
         UI.setStatus(UI.t('status.webrtcStarted', { label: state.currentDeviceLabel }), 'ok');
       };
@@ -1427,7 +1607,7 @@
         handleSessionError(UI.t('status.noFrame', { label: state.currentDeviceLabel }), gen);
       };
     } catch (err) {
-      if (gen !== state.sessionGeneration || signal.aborted || isAbortError(err)) return;
+      if (gen !== state.sessionGeneration || signal.aborted) return;
       UI.setStatus(UI.t('status.webrtcFailed', { message: err.message }), 'error');
       UI.showToast(UI.t('status.webrtcFailed', { message: err.message }), 'error');
       teardownActiveSession({ silent: true, preserveStatus: true, nextStatus: 'error' });
@@ -1699,7 +1879,9 @@
     preserveStatus = false,
     nextStatus = 'idle',
     useBeacon = false,
+    keepLease = false,
   } = {}) {
+    const prevDeviceType = state.currentDeviceType || leaseSourceType;
     releaseFrozenFrame();
     root.AnnotationHandler?.resetForSource();
     if (activeTrackCleanup) {
@@ -1769,6 +1951,12 @@
 
     disableAdjustmentPanels();
 
+    if (!keepLease) {
+      // Retry any track whose previous stop did not actually end it.
+      ownedTracks.forEach(stopOwnedTrack);
+      reportLifecycleLease('idle', prevDeviceType);
+    }
+
     if (!preserveStatus) {
       setConnectionStatus('idle', { firstFrameReady: false });
       if (!silent) UI.setStatus(UI.t('status.cameraClosed'), 'normal');
@@ -1783,15 +1971,14 @@
     if (!silent) UI.log(UI.t('log.stopping'));
     bumpGeneration();
 
-    return enqueueTransition(async () => {
-      teardownActiveSession({ silent, preserveStatus, nextStatus });
-    });
+    teardownActiveSession({ silent, preserveStatus, nextStatus });
+    return Promise.resolve();
   }
 
   // Synchronous unload cleanup for pagehide / beforeunload / tab refresh-close
   function stopForUnload() {
     root.RecordingHandler?.interrupt();
-    if (!state.stream && !state.nativeSessionId && !state.currentDeviceType && !activeAbortController && !activeDisplayRequest) {
+    if (!state.stream && !state.nativeSessionId && !state.currentDeviceType && !activeAbortController && !activeDisplayRequest && !leaseOwner) {
       root.AnnotationHandler?.resetForSource();
       return;
     }
@@ -2188,8 +2375,6 @@
 
       const isDisplay = state.currentDeviceType === 'display';
       const captureQuality = {
-        exposure: isDisplay ? 'not-applicable' : state.lastQuality.exposure,
-        brightness: isDisplay ? 0 : state.lastQuality.brightness,
         capture_mode: isDisplay
           ? 'display-media'
           : state.currentDeviceType === 'webrtc'
@@ -2199,8 +2384,6 @@
               : 'synthetic',
         is_cropped: frame.isCropped,
         annotation_count: frame.annotationCount,
-        software_adjustments: frame.softwareAdjustments,
-        capture_geometry: frame.exportPlan,
       };
       if (isDisplay) {
         captureQuality.display_surface = state.displaySurface || 'unknown';
@@ -2215,9 +2398,6 @@
           width: frame.width,
           height: frame.height,
           deviceLabel: getMetadataDeviceLabel(),
-          subject: 'none',
-          difficulty: 'none',
-          notes: '',
           quality: captureQuality,
         }),
       });
@@ -2314,6 +2494,7 @@
     start,
     stop,
     stopForUnload,
+    getClientLeaseId: () => leaseClientId,
     capture,
     generateCaptureFrame,
     createRecordingFrame,

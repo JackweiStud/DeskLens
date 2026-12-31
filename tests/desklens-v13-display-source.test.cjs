@@ -197,7 +197,28 @@ function createFakeCameraStream({ label = 'Desk USB Camera', deviceId = 'usb-1',
   };
 }
 
+function createBrowserProfile() {
+  const held = new Map();
+  return {
+    storage: new Map(),
+    held,
+    locks: {
+      async request(name, { mode, ifAvailable }, run) {
+        assert.equal(mode, 'exclusive');
+        if (ifAvailable && held.has(name)) return run(null);
+        while (held.has(name)) await held.get(name);
+        let release;
+        held.set(name, new Promise(resolve => { release = resolve; }));
+        try { return await run({ name, mode }); }
+        finally { held.delete(name); release(); }
+      },
+    },
+  };
+}
+
 function createDisplayTestHarness({
+  profile = createBrowserProfile(),
+  sessionStorage,
   supportsDisplay = true,
   getDisplayMediaImpl,
   getUserMediaImpl,
@@ -395,7 +416,7 @@ function createDisplayTestHarness({
   elementsById.get('deviceStatusPill').querySelector = () => statusTextEl;
 
   const toasts = [];
-  const storage = new Map();
+  const { storage } = profile;
   const windowListeners = {};
   const documentListeners = {};
   const fetchCalls = [];
@@ -481,6 +502,9 @@ function createDisplayTestHarness({
       const handled = await customFetch(url, opts);
       if (handled !== undefined) return handled;
     }
+    if (!backend && url === '/api/lifecycle/lease') {
+      return { ok: true, json: async () => ({ ok: true, ignored: false }) };
+    }
     if (url === '/api/system-cameras') {
       return { ok: true, status: 200, json: async () => ({ devices: deviceListState.system.slice() }) };
     }
@@ -509,12 +533,18 @@ function createDisplayTestHarness({
   const sandbox = {
     window: null,
     document: fakeDocument,
+    sessionStorage,
+    crypto: require('node:crypto'),
     navigator: {
+      locks: profile.locks,
       language: 'en-US',
       mediaDevices,
       sendBeacon: () => true,
     },
     localStorage: {
+      get length() { return storage.size; },
+      key: i => [...storage.keys()][i] ?? null,
+      removeItem: k => storage.delete(k),
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => { storage.set(k, String(v)); },
     },
@@ -677,7 +707,11 @@ test('no-camera setup exposes bilingual Screen/Window option without auto-select
   await flushMicrotasks();
 
   assert.equal(syncGestureObserved, true, 'getDisplayMedia must be invoked synchronously inside the user gesture');
-  assert.equal(rt.fetchCalls.length, fetchCountBeforeStart, 'starting display source must not depend on camera rescan');
+  assert.equal(
+    rt.fetchCalls.filter((c) => c.url !== '/api/lifecycle/lease').length,
+    fetchCountBeforeStart,
+    'starting display source must not depend on camera rescan'
+  );
   assert.equal(displayCalls.length, 1);
   assert.equal(displayCalls[0].audio, false);
   assert.equal(displayCalls[0].selfBrowserSurface, 'exclude');

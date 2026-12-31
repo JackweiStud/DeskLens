@@ -528,10 +528,44 @@
 
           <!-- Floating History Popover -->
           <div id="historyPopover" class="floating-popover history-popover" role="dialog" data-i18n-aria="btn.historyTitle" aria-label="Recent captures history" hidden>
+            <div class="history-head">
+              <div class="history-head-top">
+                <strong data-i18n="history.title">History</strong>
+                <small data-i18n="history.allDates">All dates</small>
+              </div>
+              <div class="history-search-wrap">
+                <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <circle cx="8.5" cy="8.5" r="5" />
+                  <path d="m12.3 12.3 4.5 4.5" stroke-linecap="round" />
+                </svg>
+                <input id="historySearchInput" type="search" data-i18n-placeholder="history.searchPlaceholder" data-i18n-aria="history.searchPlaceholder" placeholder="Search captures" autocomplete="off" spellcheck="false" />
+              </div>
+              <div class="history-filters">
+                <select id="historyKindFilter" data-i18n-aria="history.filterKind" aria-label="Filter by type">
+                  <option value="all" data-i18n="history.kind.all">All types</option>
+                  <option value="image" data-i18n="history.kind.image">Images</option>
+                  <option value="video" data-i18n="history.kind.video">Videos</option>
+                </select>
+                <select id="historyStatusFilter" data-i18n-aria="history.filterStatus" aria-label="Filter by status">
+                  <option value="all" data-i18n="history.status.all">All statuses</option>
+                  <option value="unprocessed" data-i18n="history.status.unprocessed">Unprocessed</option>
+                  <option value="queued" data-i18n="history.status.queued">Pending</option>
+                  <option value="processing" data-i18n="history.status.processing">Processing</option>
+                  <option value="archived" data-i18n="history.status.archived">Archived</option>
+                  <option value="failed" data-i18n="history.status.failed">Failed</option>
+                </select>
+              </div>
+            </div>
             <div class="history-list-scroll">
               <div id="recentEmptyHint" class="popover-empty" data-i18n="recent.empty">No captures yet</div>
               <ol id="recentList" class="history-list"></ol>
               <button id="historyLoadMoreBtn" type="button" class="history-load-more-btn" hidden data-i18n="recent.loadMore">Load older captures</button>
+            </div>
+            <div id="historyBatchBar" class="history-batch-bar" hidden>
+              <span id="historyBatchCount" class="history-batch-count"></span>
+              <button id="historyBatchQueueBtn" type="button" class="history-batch-btn primary" data-i18n="history.batch.queue">Pending</button>
+              <button id="historyBatchUndoBtn" type="button" class="history-batch-btn" data-i18n="history.batch.undo" hidden>Undo</button>
+              <button id="historyBatchCancelBtn" type="button" class="history-batch-btn cancel" data-i18n="history.batch.cancel">Cancel</button>
             </div>
             <div class="history-popover-note" data-i18n="recent.archiveNote">All dates · Right-click to copy · Double-click to open</div>
             <button id="openFolderButton" type="button" class="history-archive-btn">

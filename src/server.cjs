@@ -18,6 +18,7 @@ const { isInsideRoot, lstatSafe, realpathSafe, resolveSafeCapturePath, safeJoin,
 const { isAvfoundationSupported, openTarget } = require('./os-open.cjs');
 
 const { createRecordingStore } = require('./recording-store.cjs');
+const { createLifecycleGate } = require('./lifecycle-gate.cjs');
 
 const publicDir = path.join(__dirname, 'public');
 const port = Number(process.env.PORT || 8731);
@@ -487,6 +488,7 @@ function createNativePreviewManager({
   maxRemainderBytes = MAX_JPEG_REMAINDER_BYTES,
 } = {}) {
   const sessions = new Map();
+  const aliveProcesses = new Set();
   let activeSessionId = null;
   let sweepTimer = null;
 
@@ -674,6 +676,7 @@ function createNativePreviewManager({
     };
 
     sessions.set(sessionId, session);
+    aliveProcesses.add(session);
     activeSessionId = sessionId;
     ensureSweepTimer();
 
@@ -721,6 +724,7 @@ function createNativePreviewManager({
 
     const onProcessEnd = (reason) => {
       session.processExited = true;
+      aliveProcesses.delete(session);
       if (session.killTimer) {
         clearTimeout(session.killTimer);
         session.killTimer = null;
@@ -733,6 +737,7 @@ function createNativePreviewManager({
     ffmpeg.on('close', () => onProcessEnd('process-closed'));
     ffmpeg.on('exit', () => {
       session.processExited = true;
+      aliveProcesses.delete(session);
       if (session.killTimer) {
         clearTimeout(session.killTimer);
         session.killTimer = null;
@@ -839,6 +844,7 @@ function createNativePreviewManager({
     get activeSessionId() {
       return activeSessionId;
     },
+    getActiveProcessCount: () => Math.max(sessions.size, aliveProcesses.size),
     startSession,
     stopSession,
     stopAll,
@@ -858,6 +864,13 @@ function createDeskLensApp({
   pickFolderFn = pickFolderMacOs,
   pickerSupported = isNativeFolderPickerSupported(env),
   previewManager = createNativePreviewManager(),
+  exportSpawn = childProcess.spawn,
+  ffmpegBinary = 'ffmpeg',
+  exportTimeoutMs,
+  leaseTtlMs,
+  unverifiedHoldMs,
+  killGraceMs,
+  cleanupOrphansOnStart = true,
 } = {}) {
   const settingsManager = createSettingsManager({
     env,
@@ -870,6 +883,28 @@ function createDeskLensApp({
   });
 
   const recordings = createRecordingStore(appStore, now);
+  const lifecycleGate = createLifecycleGate({
+    store: appStore,
+    getNativePreviewActiveCount: () => (
+      typeof previewManager.getActiveProcessCount === 'function'
+        ? previewManager.getActiveProcessCount()
+        : previewManager.sessions.size
+    ),
+    getRecordingActiveCount: () => recordings.getActiveCount(),
+    spawn: exportSpawn,
+    ffmpegBinary,
+    now: () => now().getTime(),
+    exportTimeoutMs,
+    leaseTtlMs,
+    unverifiedHoldMs,
+    killGraceMs,
+  });
+
+  if (cleanupOrphansOnStart) {
+    try {
+      lifecycleGate.cleanupOrphanedMp4Parts(appStore.getOutputDir());
+    } catch (_) {}
+  }
 
   function resolveCapturePath(filePath, { mustExist = true } = {}) {
     const resolved = appStore.resolveCapture(filePath, { mustExist });
@@ -896,6 +931,7 @@ function createDeskLensApp({
     if (!requireLocalMutation(req, res)) return;
     try {
       const body = await readJsonObjectBody(req, 64 * 1024);
+      await lifecycleGate.preemptExport('folder_changed');
       let updated;
       if (body.reset === true) {
         updated = settingsManager.resetOutputDir();
@@ -949,7 +985,14 @@ function createDeskLensApp({
         return sendJson(res, 200, await recordings.append(id, Number(seq), req));
       }
       const body = await readJsonObjectBody(req, 32 * 1024);
-      if (!id) return sendJson(res, 201, await recordings.start(body));
+      if (!id) {
+        const releaseStart = await lifecycleGate.beginRecordingStart();
+        try {
+          return sendJson(res, 201, await recordings.start(body));
+        } finally {
+          releaseStart();
+        }
+      }
       if (action === 'abort') return sendJson(res, 200, await recordings.abort(id));
       sendJson(res, 200, await recordings.finish(id, body));
     } catch (err) {
@@ -994,7 +1037,16 @@ function createDeskLensApp({
         sendError(res, 400, 'Invalid file path or permission denied');
         return;
       }
-      const deleted = appStore.deleteCapture(body.filePath);
+      const deleted = await appStore.deleteCaptureLocked(body.filePath, {
+        beforeDelete: (resolved) => {
+          if (lifecycleGate.isExportingCapture(resolved)) {
+            const err = new Error('Cannot delete a video while MP4 export is in progress.');
+            err.statusCode = 409;
+            err.code = 'export_in_progress';
+            throw err;
+          }
+        },
+      });
       if (!deleted) {
         sendError(res, 404, 'Capture file not found');
         return;
@@ -1004,9 +1056,13 @@ function createDeskLensApp({
         deleted: deleted.deleted,
         relativeImagePath: deleted.relativeImagePath,
         deletedCount: deleted.deletedCount,
+        deletedMp4: Boolean(deleted.deletedMp4),
       });
     } catch (error) {
-      sendError(res, error.statusCode || 400, error.message);
+      sendJson(res, error.statusCode || 400, {
+        error: error.message,
+        code: error.code || 'delete_failed',
+      });
     }
   }
 
@@ -1014,9 +1070,15 @@ function createDeskLensApp({
     try {
       const rawLimit = url.searchParams.get('limit');
       const rawOffset = url.searchParams.get('offset');
+      const rawMaxScan = url.searchParams.get('maxScan');
       const limit = rawLimit !== null ? Number(rawLimit) : 20;
       const offset = rawOffset !== null ? Number(rawOffset) : 0;
-      const page = appStore.listCaptures({ limit, offset });
+      const kind = url.searchParams.get('kind') || 'all';
+      const status = url.searchParams.get('status') || 'all';
+      const q = url.searchParams.get('q') || '';
+      const cursor = url.searchParams.get('cursor') || '';
+      const maxScan = rawMaxScan !== null ? Number(rawMaxScan) : undefined;
+      const page = appStore.listCaptures({ limit, offset, kind, status, q, cursor, maxScan });
       sendJson(res, 200, {
         ...page,
         outputDir: appStore.outputDir,
@@ -1024,6 +1086,113 @@ function createDeskLensApp({
     } catch (error) {
       sendError(res, 500, error.message);
     }
+  }
+
+  async function handleExportMp4(req, res) {
+    if (!requireLocalMutation(req, res)) return;
+    try {
+      const body = await readJsonObjectBody(req, 64 * 1024);
+      const candidate = appStore.resolveCapture(body.filePath, { mustExist: false });
+      if (!candidate) {
+        sendJson(res, 400, { error: 'Invalid file path or permission denied', code: 'invalid_path' });
+        return;
+      }
+      const result = await lifecycleGate.exportMp4(body.filePath);
+      sendJson(res, 200, result);
+    } catch (error) {
+      sendJson(res, error.statusCode || 500, {
+        error: error.message,
+        code: error.code || 'export_failed',
+        ...(error.blockingReasons ? { blockingReasons: error.blockingReasons } : {}),
+      });
+    }
+  }
+
+  async function handleUpdateCaptureStatus(req, res) {
+    if (!requireLocalMutation(req, res)) return;
+    try {
+      const body = await readJsonObjectBody(req, 256 * 1024);
+      const result = await appStore.updateCaptureStatus(body.filePaths, body.status);
+      sendJson(res, 200, result);
+    } catch (error) {
+      sendJson(res, error.statusCode || 400, {
+        error: error.message,
+        code: error.code || 'status_update_failed',
+      });
+    }
+  }
+
+  async function handleRecoverAbandonedCaptures(req, res) {
+    if (!requireLocalMutation(req, res)) return;
+    try {
+      const body = await readJsonObjectBody(req, 256 * 1024);
+      const result = await appStore.recoverAbandonedCaptures(body.filePaths, {
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+      });
+      sendJson(res, 200, result);
+    } catch (error) {
+      sendJson(res, error.statusCode || 400, {
+        error: error.message,
+        code: error.code || 'recover_failed',
+      });
+    }
+  }
+
+  async function handleResolveCapturePath(req, res) {
+    if (!requireLocalMutation(req, res)) return;
+    try {
+      const body = await readJsonObjectBody(req, 64 * 1024);
+      const variant = typeof body.variant === 'string' && body.variant.trim()
+        ? body.variant.trim().toLowerCase()
+        : 'webm';
+      if (variant !== 'webm' && variant !== 'mp4') {
+        sendJson(res, 400, { error: 'Variant must be webm or mp4.', code: 'invalid_variant' });
+        return;
+      }
+      const candidate = appStore.resolveCapture(body.filePath, { mustExist: false });
+      if (!candidate) {
+        sendJson(res, 400, { error: 'Invalid file path or permission denied', code: 'invalid_path' });
+        return;
+      }
+      if (!candidate.fileName.toLowerCase().endsWith('.webm')) {
+        sendJson(res, 400, { error: 'Path resolution is only supported for recorded videos.', code: 'not_video' });
+        return;
+      }
+      const resolved = appStore.resolveCaptureVariant(body.filePath, variant);
+      if (!resolved) {
+        sendJson(res, 404, { error: 'Requested video file not found.', code: 'not_found' });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        variant: resolved.variant,
+        path: resolved.path,
+        relativePath: resolved.relativePath,
+      });
+    } catch (error) {
+      sendJson(res, error.statusCode || 400, {
+        error: error.message,
+        code: error.code || 'resolve_path_failed',
+      });
+    }
+  }
+
+  async function handleLifecycleLease(req, res) {
+    if (!requireLocalMutation(req, res)) return;
+    try {
+      const body = await readJsonObjectBody(req, 32 * 1024);
+      const result = await lifecycleGate.updateClientLease(body);
+      sendJson(res, 200, result);
+    } catch (error) {
+      sendJson(res, error.statusCode || 400, {
+        error: error.message,
+        code: error.code || 'invalid_lease',
+      });
+    }
+  }
+
+  function handleLifecycleStatus(res) {
+    sendJson(res, 200, lifecycleGate.getStatus());
   }
 
   async function handleOpenScans(req, res) {
@@ -1056,13 +1225,24 @@ function createDeskLensApp({
         sendError(res, 400, 'Invalid file path or permission denied');
         return;
       }
-      const resolved = appStore.resolveCapture(body.filePath, { mustExist: true });
+      const variant = typeof body.variant === 'string' && body.variant.trim()
+        ? body.variant.trim().toLowerCase()
+        : 'primary';
+      if (variant !== 'primary' && variant !== 'webm' && variant !== 'mp4') {
+        sendError(res, 400, 'Invalid file variant');
+        return;
+      }
+      const resolved = appStore.resolveCaptureVariant(body.filePath, variant);
       if (!resolved) {
         sendError(res, 404, 'File not found or invalid path');
         return;
       }
-      openTargetFn(resolved.imagePath, { folder: false });
-      sendJson(res, 200, { opened: resolved.imagePath, relativeImagePath: resolved.relativeImagePath });
+      openTargetFn(resolved.path, { folder: false });
+      sendJson(res, 200, {
+        opened: resolved.path,
+        relativeImagePath: resolved.relativePath,
+        variant: resolved.variant,
+      });
     } catch (error) {
       sendError(res, error.statusCode || 400, error.message);
     }
@@ -1077,20 +1257,25 @@ function createDeskLensApp({
     try {
       const body = await readJsonObjectBody(req, 1024 * 1024);
       const deviceIndex = Number(body.deviceIndex);
-      const result = await captureAvfoundationFrame({
-        store: appStore,
-        deviceIndex,
-        deviceLabel: body.deviceLabel || `AVFoundation Camera ${deviceIndex}`,
-        subject: body.subject,
-        difficulty: body.difficulty,
-        notes: body.notes,
-      });
-      sendJson(res, 201, {
-        imagePath: result.relativeImagePath,
-        metaPath: result.relativeMetaPath,
-        imageUrl: `/captures/${result.relativeImagePath}`,
-        meta: result.meta,
-      });
+      const releaseCapture = await lifecycleGate.beginNativeCapture();
+      try {
+        const result = await captureAvfoundationFrame({
+          store: appStore,
+          deviceIndex,
+          deviceLabel: body.deviceLabel || `AVFoundation Camera ${deviceIndex}`,
+          subject: body.subject,
+          difficulty: body.difficulty,
+          notes: body.notes,
+        });
+        sendJson(res, 201, {
+          imagePath: result.relativeImagePath,
+          metaPath: result.relativeMetaPath,
+          imageUrl: `/captures/${result.relativeImagePath}`,
+          meta: result.meta,
+        });
+      } finally {
+        releaseCapture();
+      }
     } catch (error) {
       sendError(res, error.statusCode || 400, error.stderr || error.message);
     }
@@ -1105,18 +1290,23 @@ function createDeskLensApp({
     try {
       const body = await readJsonObjectBody(req, 1024 * 1024);
       const deviceIndex = Number(body.deviceIndex);
-      const session = previewManager.startSession({
-        deviceIndex,
-        deviceLabel: body.deviceLabel || `AVFoundation Camera ${deviceIndex}`,
-      });
-      sendJson(res, 201, {
-        sessionId: session.id,
-        deviceIndex: session.deviceIndex,
-        deviceLabel: session.deviceLabel,
-        fps: session.fps,
-        streamUrl: `/api/native-preview/stream?sessionId=${encodeURIComponent(session.id)}`,
-        frameUrl: `/api/native-preview/frame?sessionId=${encodeURIComponent(session.id)}`,
-      });
+      const releaseStart = await lifecycleGate.beginNativePreviewStart();
+      try {
+        const session = previewManager.startSession({
+          deviceIndex,
+          deviceLabel: body.deviceLabel || `AVFoundation Camera ${deviceIndex}`,
+        });
+        sendJson(res, 201, {
+          sessionId: session.id,
+          deviceIndex: session.deviceIndex,
+          deviceLabel: session.deviceLabel,
+          fps: session.fps,
+          streamUrl: `/api/native-preview/stream?sessionId=${encodeURIComponent(session.id)}`,
+          frameUrl: `/api/native-preview/frame?sessionId=${encodeURIComponent(session.id)}`,
+        });
+      } finally {
+        releaseStart();
+      }
     } catch (error) {
       sendError(res, error.statusCode || 400, error.message);
     }
@@ -1163,7 +1353,7 @@ function createDeskLensApp({
     res.end(session.latestFrame);
   }
 
-  function handleNativePreview(url, req, res) {
+  async function handleNativePreview(url, req, res) {
     if (!isAvfoundationSupported()) {
       rejectUnsupportedAvfoundation(res);
       return;
@@ -1174,8 +1364,16 @@ function createDeskLensApp({
       return;
     }
     const deviceLabel = url.searchParams.get('deviceLabel') || undefined;
-    const session = previewManager.startSession({ deviceIndex, deviceLabel });
-    previewManager.attachStream(session.id, req, res, { stopOnDisconnect: true });
+    const releaseStart = await lifecycleGate.beginNativePreviewStart();
+    try {
+      if (req.destroyed || res.destroyed || res.writableEnded) return;
+      const session = previewManager.startSession({ deviceIndex, deviceLabel });
+      previewManager.attachStream(session.id, req, res, { stopOnDisconnect: true });
+    } catch (error) {
+      if (!res.headersSent) sendError(res, error.statusCode || 400, error.message);
+    } finally {
+      releaseStart();
+    }
   }
 
   function requestHandler(req, res) {
@@ -1250,6 +1448,36 @@ function createDeskLensApp({
       return;
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/captures/export-mp4') {
+      handleExportMp4(req, res);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/captures/status') {
+      handleUpdateCaptureStatus(req, res);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/captures/recover') {
+      handleRecoverAbandonedCaptures(req, res);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/captures/path') {
+      handleResolveCapturePath(req, res);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/lifecycle/lease') {
+      handleLifecycleLease(req, res);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/lifecycle/status') {
+      handleLifecycleStatus(res);
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/open-scans') {
       handleOpenScans(req, res);
       return;
@@ -1291,7 +1519,7 @@ function createDeskLensApp({
     }
 
     if (req.method === 'GET' && url.pathname === '/api/native-preview') {
-      handleNativePreview(url, req, res);
+      void handleNativePreview(url, req, res);
       return;
     }
 
@@ -1324,6 +1552,7 @@ function createDeskLensApp({
   httpServer.on('close', () => {
     void recordings.close();
     previewManager.stopAll('server-close');
+    void lifecycleGate.preemptExport('server_close');
   });
 
   return {
@@ -1332,6 +1561,8 @@ function createDeskLensApp({
     store: appStore,
     settingsManager,
     nativePreviewManager: previewManager,
+    lifecycleGate,
+    recordings,
     resolveCapturePath,
   };
 }
@@ -1346,6 +1577,7 @@ const resolveCapturePath = defaultApp.resolveCapturePath;
 if (require.main === module) {
   const handleProcessShutdown = () => {
     nativePreviewManager.stopAll('process-signal');
+    void defaultApp.lifecycleGate.preemptExport('process_signal');
     server.close(() => process.exit(0));
   };
   process.on('SIGINT', handleProcessShutdown);

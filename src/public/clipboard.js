@@ -62,10 +62,40 @@
     return pngBlob;
   }
 
+  async function copyText(text, clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : null) {
+    if (typeof text !== 'string' || text.length === 0) {
+      throw new Error('Expected non-empty text to copy');
+    }
+    if (clipboard && typeof clipboard.writeText === 'function') {
+      await clipboard.writeText(text);
+      return text;
+    }
+    if (typeof document !== 'undefined' && typeof document.execCommand === 'function' && document.body) {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      try {
+        textarea.select();
+        const ok = document.execCommand('copy');
+        if (!ok) throw new Error('Clipboard copy command failed');
+        return text;
+      } finally {
+        textarea.remove();
+      }
+    }
+    const error = new Error('Clipboard API unavailable');
+    error.code = 'clipboard_unavailable';
+    throw error;
+  }
+
   return {
     dataUrlToBlob,
     blobToPngBlob,
     copyPngBlob,
     copyImageSource,
+    copyText,
   };
 });

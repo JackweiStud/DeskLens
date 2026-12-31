@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const {
+  inspectSafeSiblingFile,
   isInsideRoot,
   isValidDateDirName,
   lstatSafe,
@@ -10,11 +11,43 @@ const {
   realpathSafe,
   resolveSafeCapturePath,
 } = require('./path-utils.cjs');
+const {
+  VALID_STATUSES,
+  assertDeletableMetadata,
+  inspectMetadataStrict,
+  recoverAbandonedClaim,
+  reverifyLockedCapture,
+  sanitizeArchiveRef,
+  sanitizeFailedReason,
+  sanitizePlainText,
+  transitionCaptureStatusForUi,
+  withCaptureLock,
+} = require('./status-lock.cjs');
 
 const DEFAULT_CONFIG_PATH = path.resolve(__dirname, '..', '.desklens', 'settings.json');
 const DEFAULT_CAPTURES_DIR = path.resolve(__dirname, '..', 'captures');
 const MAX_META_BYTES = 64 * 1024;
-const ALLOWED_META_STRINGS = ['captured_at', 'source', 'source_type', 'display_surface', 'device_label', 'stage', 'status', 'subject', 'difficulty', 'notes'];
+const DEFAULT_MAX_SCAN = 2000;
+const MAX_STATUS_BATCH = 50;
+const ALLOWED_META_STRINGS = [
+  'captured_at',
+  'started_at',
+  'source',
+  'source_type',
+  'display_surface',
+  'device_label',
+  'status',
+  'subject',
+  'difficulty',
+  'notes',
+  'queued_at',
+  'claimed_at',
+  'archived_at',
+  'archive_ref',
+  'failed_at',
+  'failed_reason',
+  'idempotency_key',
+];
 
 function pad(number, length = 2) {
   return String(number).padStart(length, '0');
@@ -229,9 +262,22 @@ function sanitizeUntrustedMeta(rawObj) {
   const clean = {};
 
   for (const key of ALLOWED_META_STRINGS) {
-    if (typeof rawObj[key] === 'string') {
-      clean[key] = rawObj[key].slice(0, 512);
+    if (typeof rawObj[key] !== 'string') continue;
+    if (key === 'status') {
+      if (VALID_STATUSES.has(rawObj[key])) clean[key] = rawObj[key];
+      continue;
     }
+    if (key === 'archive_ref') {
+      const safeRef = sanitizeArchiveRef(rawObj[key]);
+      if (safeRef) clean[key] = safeRef;
+      continue;
+    }
+    if (key === 'failed_reason') {
+      const safeReason = sanitizeFailedReason(rawObj[key]);
+      if (safeReason) clean[key] = safeReason;
+      continue;
+    }
+    clean[key] = sanitizePlainText(rawObj[key], 512);
   }
 
   if (Number.isInteger(rawObj.width) && rawObj.width > 0 && rawObj.width <= 32768) {
@@ -270,46 +316,114 @@ function sanitizeUntrustedMeta(rawObj) {
   return clean;
 }
 
-function readSafeCaptureMeta(metaPath, realDateDir) {
-  if (!metaPath) return {};
-  const lstat = lstatSafe(metaPath);
-  if (!lstat || lstat.isSymbolicLink() || !lstat.isFile() || lstat.size > MAX_META_BYTES) {
-    return {};
+function readCaptureMetaStrict(realDateDir, baseName) {
+  const inspection = inspectMetadataStrict(realDateDir, baseName);
+  if (!inspection.ok) {
+    return {
+      meta: {},
+      status: 'unknown',
+      metaError: inspection.reason,
+      claimantDead: false,
+    };
   }
-  const realMeta = realpathSafe(metaPath);
-  if (!realMeta || !isInsideRoot(realDateDir, realMeta)) return {};
-  try {
-    const parsed = JSON.parse(fs.readFileSync(realMeta, 'utf8'));
-    return sanitizeUntrustedMeta(parsed);
-  } catch {
-    return {};
+  return {
+    meta: inspection.rawMeta ? sanitizeUntrustedMeta(inspection.rawMeta) : {},
+    status: inspection.status,
+    metaError: null,
+    claimantDead: Boolean(inspection.claimantDead),
+  };
+}
+
+function compareEntriesDesc(a, b) {
+  if (a.dateDir !== b.dateDir) {
+    return b.dateDir.localeCompare(a.dateDir);
   }
+  if (a.parsedName.timestampKey !== b.parsedName.timestampKey) {
+    return b.parsedName.timestampKey.localeCompare(a.parsedName.timestampKey);
+  }
+  if (a.parsedName.sequence !== b.parsedName.sequence) {
+    return b.parsedName.sequence - a.parsedName.sequence;
+  }
+  return b.fileName.localeCompare(a.fileName);
+}
+
+function parseListCursor(rawCursor) {
+  if (typeof rawCursor !== 'string' || !rawCursor.trim()) return null;
+  const parts = rawCursor.trim().split('/');
+  if (parts.length !== 2) return null;
+  const [dateDir, fileName] = parts;
+  if (!isValidDateDirName(dateDir)) return null;
+  const parsedName = parseArchiveFilename(fileName);
+  if (!parsedName) return null;
+  return { dateDir, fileName, parsedName };
+}
+
+function matchesSearchQuery(entry, meta, needle) {
+  if (!needle) return true;
+  const haystacks = [
+    entry.dateDir,
+    entry.fileName,
+    meta.subject,
+    meta.notes,
+    meta.device_label,
+    meta.failed_reason,
+    meta.archive_ref,
+  ];
+  for (const field of haystacks) {
+    if (typeof field === 'string' && field.toLowerCase().includes(needle)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
  * Chronologically lists verified DeskLens captures across all valid local date folders
- * under `rootDir` with bounded pagination (stops scanning older date folders once page + 1 found).
+ * under `rootDir` with unified deterministic ordering, filtering, and scan-bounded pagination.
  */
-function listCaptures(rootDir, { limit = 20, offset = 0 } = {}) {
+function listCaptures(rootDir, {
+  limit = 20,
+  offset = 0,
+  kind = 'all',
+  status = 'all',
+  q = '',
+  cursor = '',
+  maxScan = DEFAULT_MAX_SCAN,
+} = {}) {
   const safeLimit = Math.max(1, Math.min(50, Math.floor(Number(limit) || 20)));
-  const safeOffset = Math.max(0, Math.min(10000, Math.floor(Number(offset) || 0)));
+  const parsedCursor = parseListCursor(cursor);
+  const safeOffset = parsedCursor ? 0 : Math.max(0, Math.min(10000, Math.floor(Number(offset) || 0)));
+  const safeKind = kind === 'image' || kind === 'video' ? kind : 'all';
+  const safeStatus = VALID_STATUSES.has(status) ? status : 'all';
+  const safeQuery = typeof q === 'string' ? q.trim().slice(0, 100).toLowerCase() : '';
+  const safeMaxScan = Math.max(1, Math.min(50000, Math.floor(Number(maxScan) || DEFAULT_MAX_SCAN)));
+
+  const emptyResult = {
+    items: [],
+    limit: safeLimit,
+    offset: safeOffset,
+    hasMore: false,
+    nextOffset: null,
+    nextCursor: null,
+    scanTruncated: false,
+    scannedCount: 0,
+  };
 
   const realRoot = realpathSafe(rootDir);
-  if (!realRoot) {
-    return { items: [], limit: safeLimit, offset: safeOffset, hasMore: false, nextOffset: null };
-  }
+  if (!realRoot) return emptyResult;
 
   let rootEntries;
   try {
     rootEntries = fs.readdirSync(realRoot, { withFileTypes: true });
   } catch {
-    return { items: [], limit: safeLimit, offset: safeOffset, hasMore: false, nextOffset: null };
+    return emptyResult;
   }
 
   const dateDirs = [];
   for (const entry of rootEntries) {
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     if (!isValidDateDirName(entry.name)) continue;
+    if (parsedCursor && entry.name.localeCompare(parsedCursor.dateDir) > 0) continue;
     const fullDateDir = path.join(realRoot, entry.name);
     const dirReal = realpathSafe(fullDateDir);
     if (!dirReal || !isInsideRoot(realRoot, dirReal) || dirReal === realRoot) continue;
@@ -319,12 +433,22 @@ function listCaptures(rootDir, { limit = 20, offset = 0 } = {}) {
   // Newest date folder first
   dateDirs.sort((a, b) => b.name.localeCompare(a.name));
 
-  const targetCount = safeOffset + safeLimit + 1; // +1 to know hasMore without scanning remaining folders
+  const needMetaForFilter = safeStatus !== 'all' || safeQuery.length > 0;
+  const targetMatches = safeOffset + safeLimit + 1;
   const matchedEntries = [];
+  let scannedCount = 0;
+  let lastScannedEntry = null;
+  let reachedScanBudget = false;
+  let hasUnscannedEntries = false;
 
-  for (const dir of dateDirs) {
-    if (matchedEntries.length >= targetCount) break;
+  for (let dirIdx = 0; dirIdx < dateDirs.length; dirIdx++) {
+    if (matchedEntries.length >= targetMatches) break;
+    if (reachedScanBudget) {
+      hasUnscannedEntries = true;
+      break;
+    }
 
+    const dir = dateDirs[dirIdx];
     let fileEntries;
     try {
       fileEntries = fs.readdirSync(dir.dirPath, { withFileTypes: true });
@@ -338,51 +462,75 @@ function listCaptures(rootDir, { limit = 20, offset = 0 } = {}) {
       const parsedName = parseArchiveFilename(entry.name);
       if (!parsedName) continue;
 
-      const fullImagePath = path.join(dir.dirPath, entry.name);
+      const entryKind = parsedName.extension === 'webm' ? 'video' : 'image';
+      if (safeKind !== 'all' && entryKind !== safeKind) continue;
+
+      const candidate = {
+        dateDir: dir.name,
+        realDateDir: dir.dirPath,
+        fileName: entry.name,
+        kind: entryKind,
+        parsedName,
+      };
+      if (parsedCursor && compareEntriesDesc(candidate, parsedCursor) <= 0) {
+        continue;
+      }
+      dayItems.push(candidate);
+    }
+
+    dayItems.sort(compareEntriesDesc);
+
+    for (let i = 0; i < dayItems.length; i++) {
+      if (matchedEntries.length >= targetMatches) {
+        hasUnscannedEntries = true;
+        break;
+      }
+      if (scannedCount >= safeMaxScan) {
+        reachedScanBudget = true;
+        hasUnscannedEntries = true;
+        break;
+      }
+
+      const item = dayItems[i];
+      const fullImagePath = path.join(dir.dirPath, item.fileName);
       const imageLstat = lstatSafe(fullImagePath);
       if (!imageLstat || imageLstat.isSymbolicLink() || !imageLstat.isFile()) continue;
       const realImage = realpathSafe(fullImagePath);
       if (!realImage || !isInsideRoot(dir.dirPath, realImage)) continue;
 
-      dayItems.push({
-        dateDir: dir.name,
-        realDateDir: dir.dirPath,
-        fileName: entry.name,
-        imagePath: realImage,
-        parsedName,
-        stat: imageLstat,
-      });
-    }
+      scannedCount += 1;
+      item.imagePath = realImage;
+      item.stat = imageLstat;
+      item.baseName = path.parse(item.fileName).name;
+      item.relativeImagePath = `${item.dateDir}/${item.fileName}`;
+      lastScannedEntry = item;
 
-    // Within a date folder: newest capture timestamp first, then sequence descending, then filename descending
-    dayItems.sort((a, b) => {
-      if (a.parsedName.timestampKey !== b.parsedName.timestampKey) {
-        return b.parsedName.timestampKey.localeCompare(a.parsedName.timestampKey);
+      if (needMetaForFilter) {
+        const read = readCaptureMetaStrict(item.realDateDir, item.baseName);
+        if (safeStatus !== 'all' && read.status !== safeStatus) continue;
+        if (safeQuery && !matchesSearchQuery(item, read.meta, safeQuery)) continue;
+        item.meta = read.meta;
+        item.status = read.status;
+        item.metaError = read.metaError;
+        item.claimantDead = read.claimantDead;
       }
-      if (a.parsedName.extension === 'webm' || b.parsedName.extension === 'webm') {
-        return Math.trunc(b.stat.mtimeMs) - Math.trunc(a.stat.mtimeMs)
-          || b.fileName.localeCompare(a.fileName);
-      }
-      if (a.parsedName.sequence !== b.parsedName.sequence) {
-        return b.parsedName.sequence - a.parsedName.sequence;
-      }
-      return b.fileName.localeCompare(a.fileName);
-    });
 
-    for (const item of dayItems) {
       matchedEntries.push(item);
-      if (matchedEntries.length >= targetCount) break;
     }
   }
 
-  const hasMore = matchedEntries.length > safeOffset + safeLimit;
+  const hasExtraMatch = matchedEntries.length > safeOffset + safeLimit;
   const pageSlice = matchedEntries.slice(safeOffset, safeOffset + safeLimit);
+  const scanTruncated = !hasExtraMatch && reachedScanBudget && hasUnscannedEntries;
+  const hasMore = hasExtraMatch || scanTruncated;
 
   const items = pageSlice.map((entry) => {
-    const baseName = path.parse(entry.fileName).name;
-    const metaCandidate = path.join(entry.realDateDir, `${baseName}.json`);
-    const meta = readSafeCaptureMeta(metaCandidate, entry.realDateDir);
-    const relativeImagePath = `${entry.dateDir}/${entry.fileName}`;
+    const read = entry.meta !== undefined
+      ? { meta: entry.meta, status: entry.status, metaError: entry.metaError || null, claimantDead: Boolean(entry.claimantDead) }
+      : readCaptureMetaStrict(entry.realDateDir, entry.baseName);
+    const meta = read.meta;
+    const statusValue = read.status;
+    const relativeImagePath = entry.relativeImagePath;
 
     // Prefer valid captured_at timestamp if present, else local filename timestamp, else stat mtime
     const metaTime = typeof meta.captured_at === 'string' ? Date.parse(meta.captured_at) : NaN;
@@ -392,8 +540,23 @@ function listCaptures(rootDir, { limit = 20, offset = 0 } = {}) {
         ? entry.parsedName.localTimeMs
         : entry.stat.mtimeMs;
 
+    let hasMp4 = false;
+    let mp4Path = null;
+    if (entry.kind === 'video') {
+      const mp4Check = inspectSafeSiblingFile(entry.realDateDir, `${entry.baseName}.mp4`);
+      if (mp4Check.status === 'ok' && mp4Check.stat.size > 0) {
+        hasMp4 = true;
+        mp4Path = `${entry.dateDir}/${entry.baseName}.mp4`;
+      }
+    }
+
     return {
-      kind: entry.parsedName.extension === 'webm' ? 'video' : 'image',
+      kind: entry.kind,
+      status: statusValue,
+      ...(read.metaError ? { metaError: read.metaError } : {}),
+      ...(read.claimantDead ? { claimantDead: true } : {}),
+      hasMp4,
+      mp4Path,
       imagePath: relativeImagePath,
       relativeImagePath,
       url: `/captures/${relativeImagePath}`,
@@ -404,12 +567,22 @@ function listCaptures(rootDir, { limit = 20, offset = 0 } = {}) {
     };
   });
 
+  let nextCursor = null;
+  if (hasExtraMatch && items.length > 0) {
+    nextCursor = items[items.length - 1].relativeImagePath;
+  } else if (scanTruncated && lastScannedEntry) {
+    nextCursor = lastScannedEntry.relativeImagePath;
+  }
+
   return {
     items,
     limit: safeLimit,
     offset: safeOffset,
     hasMore,
-    nextOffset: hasMore ? safeOffset + items.length : null,
+    nextOffset: hasExtraMatch ? safeOffset + items.length : null,
+    nextCursor,
+    scanTruncated,
+    scannedCount,
   };
 }
 
@@ -522,7 +695,7 @@ function createCaptureStore({ outputDir = resolveOutputDir(), now = () => new Da
     return currentOutputDir;
   }
 
-  async function saveCapture({ imageBuffer, mimeType, thumbnail, deviceLabel = 'Unknown Camera', width, height, quality = {}, subject = 'math', difficulty = 'none', notes = '' }) {
+  async function saveCapture({ imageBuffer, mimeType, thumbnail, deviceLabel = 'Unknown Camera', width, height, quality = {}, subject, difficulty, notes }) {
     if (!Buffer.isBuffer(imageBuffer) || imageBuffer.length === 0) {
       throw new Error('imageBuffer must be a non-empty Buffer');
     }
@@ -560,13 +733,23 @@ function createCaptureStore({ outputDir = resolveOutputDir(), now = () => new Da
       width,
       height,
       thumbnail: safeThumbnail(thumbnail),
-      stage: 'raw_scan',
       status: 'unprocessed',
-      quality,
-      subject,
-      difficulty,
-      notes,
     };
+    if (quality && typeof quality === 'object' && !Array.isArray(quality) && Object.keys(quality).length > 0) {
+      meta.quality = quality;
+    }
+    const cleanSubject = typeof subject === 'string' ? subject.trim() : '';
+    if (cleanSubject && cleanSubject.toLowerCase() !== 'none') {
+      meta.subject = cleanSubject;
+    }
+    const cleanDifficulty = typeof difficulty === 'string' ? difficulty.trim() : '';
+    if (cleanDifficulty && cleanDifficulty.toLowerCase() !== 'none') {
+      meta.difficulty = cleanDifficulty;
+    }
+    const cleanNotes = typeof notes === 'string' ? notes.trim() : '';
+    if (cleanNotes) {
+      meta.notes = cleanNotes;
+    }
     fs.writeFileSync(metaPath, `${JSON.stringify(meta, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
 
     return {
@@ -586,25 +769,246 @@ function createCaptureStore({ outputDir = resolveOutputDir(), now = () => new Da
     return resolveSafeCapturePath(currentOutputDir, requestPath, options);
   }
 
-  function deleteCapture(requestPath) {
+  function resolveCaptureVariant(requestPath, variant = 'primary') {
     const resolved = resolveSafeCapturePath(currentOutputDir, requestPath, { mustExist: true });
     if (!resolved) return null;
+    const isVideo = resolved.fileName.toLowerCase().endsWith('.webm');
+    const normalizedVariant = typeof variant === 'string' && variant.trim()
+      ? variant.trim().toLowerCase()
+      : 'primary';
+
+    if (normalizedVariant === 'primary') {
+      return {
+        resolved,
+        kind: isVideo ? 'video' : 'image',
+        variant: isVideo ? 'webm' : 'image',
+        path: resolved.imagePath,
+        relativePath: resolved.relativeImagePath,
+      };
+    }
+
+    if (normalizedVariant === 'webm') {
+      if (!isVideo) return null;
+      return {
+        resolved,
+        kind: 'video',
+        variant: 'webm',
+        path: resolved.imagePath,
+        relativePath: resolved.relativeImagePath,
+      };
+    }
+
+    if (normalizedVariant === 'mp4') {
+      if (!isVideo) return null;
+      const mp4Check = inspectSafeSiblingFile(resolved.realDateDir, `${resolved.baseName}.mp4`);
+      if (mp4Check.status !== 'ok' || !mp4Check.stat || mp4Check.stat.size <= 0) {
+        return null;
+      }
+      return {
+        resolved,
+        kind: 'video',
+        variant: 'mp4',
+        path: mp4Check.path,
+        relativePath: `${resolved.dateDir}/${resolved.baseName}.mp4`,
+      };
+    }
+
+    return null;
+  }
+
+  function unlinkResolvedCapture(resolved) {
+    assertDeletableMetadata(resolved);
 
     let deletedCount = 0;
+    let deletedMp4 = false;
+
     if (fs.existsSync(resolved.imagePath)) {
       fs.unlinkSync(resolved.imagePath);
       deletedCount += 1;
     }
     if (resolved.metaPath && fs.existsSync(resolved.metaPath)) {
-      fs.unlinkSync(resolved.metaPath);
-      deletedCount += 1;
+      const metaCheck = inspectSafeSiblingFile(resolved.realDateDir, `${resolved.baseName}.json`);
+      if (metaCheck.status === 'ok') {
+        fs.unlinkSync(metaCheck.path);
+        deletedCount += 1;
+      }
+    }
+    if (resolved.fileName.toLowerCase().endsWith('.webm')) {
+      const mp4Check = inspectSafeSiblingFile(resolved.realDateDir, `${resolved.baseName}.mp4`);
+      if (mp4Check.status === 'ok') {
+        fs.unlinkSync(mp4Check.path);
+        deletedCount += 1;
+        deletedMp4 = true;
+      }
     }
 
     return {
       deleted: resolved.imagePath,
       relativeImagePath: resolved.relativeImagePath,
       deletedCount,
+      deletedMp4,
     };
+  }
+
+  function deleteCapture(requestPath) {
+    const resolved = resolveSafeCapturePath(currentOutputDir, requestPath, { mustExist: true });
+    if (!resolved) return null;
+    return unlinkResolvedCapture(resolved);
+  }
+
+  async function deleteCaptureLocked(requestPath, { beforeDelete } = {}) {
+    const pinnedRoot = realpathSafe(currentOutputDir);
+    if (!pinnedRoot) return null;
+    const resolved = resolveSafeCapturePath(pinnedRoot, requestPath, { mustExist: true });
+    if (!resolved) return null;
+
+    return withCaptureLock(resolved, async (lockContext) => {
+      // Never cross into a different save folder if settings changed while waiting for the lock.
+      if (realpathSafe(currentOutputDir) !== pinnedRoot) {
+        const err = new Error('Save folder changed while waiting to delete capture.');
+        err.statusCode = 409;
+        err.code = 'folder_changed';
+        throw err;
+      }
+      const verified = reverifyLockedCapture(resolved);
+      if (!verified.ok) {
+        if (verified.reason === 'not_found') return null;
+        const err = new Error('Capture file changed while waiting to delete.');
+        err.statusCode = 409;
+        err.code = verified.reason;
+        throw err;
+      }
+      lockContext.assertOwned();
+      if (typeof beforeDelete === 'function') {
+        await beforeDelete(verified.resolved);
+      }
+      lockContext.assertOwned();
+      return unlinkResolvedCapture(verified.resolved);
+    });
+  }
+
+  async function updateCaptureStatus(filePaths, nextStatus) {
+    if (!Array.isArray(filePaths) || filePaths.length === 0) {
+      const err = new Error('filePaths must be a non-empty array.');
+      err.statusCode = 400;
+      err.code = 'invalid_file_paths';
+      throw err;
+    }
+    if (nextStatus !== 'queued' && nextStatus !== 'unprocessed') {
+      const err = new Error('status must be queued or unprocessed.');
+      err.statusCode = 400;
+      err.code = 'invalid_status';
+      throw err;
+    }
+
+    const uniquePaths = [];
+    const seen = new Set();
+    for (const item of filePaths) {
+      if (typeof item !== 'string' || !item.trim()) continue;
+      const trimmed = item.trim();
+      if (seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      uniquePaths.push(trimmed);
+    }
+
+    if (uniquePaths.length === 0) {
+      const err = new Error('filePaths must contain at least one valid relative path.');
+      err.statusCode = 400;
+      err.code = 'invalid_file_paths';
+      throw err;
+    }
+    if (uniquePaths.length > MAX_STATUS_BATCH) {
+      const err = new Error(`At most ${MAX_STATUS_BATCH} captures can be updated per request.`);
+      err.statusCode = 400;
+      err.code = 'batch_too_large';
+      throw err;
+    }
+
+    const pinnedRoot = realpathSafe(currentOutputDir);
+    if (!pinnedRoot) {
+      return {
+        updated: [],
+        skipped: uniquePaths.map((filePath) => ({ filePath, reason: 'not_found' })),
+      };
+    }
+
+    const updated = [];
+    const skipped = [];
+    for (const filePath of uniquePaths) {
+      if (realpathSafe(currentOutputDir) !== pinnedRoot) {
+        skipped.push({ filePath, reason: 'folder_changed' });
+        continue;
+      }
+      const candidate = resolveSafeCapturePath(pinnedRoot, filePath, { mustExist: false });
+      if (!candidate) {
+        skipped.push({ filePath, reason: 'invalid_path' });
+        continue;
+      }
+      const result = await transitionCaptureStatusForUi(pinnedRoot, filePath, nextStatus, { now });
+      if (result.updated) {
+        updated.push({
+          filePath: result.filePath,
+          status: result.status,
+          queued_at: result.queued_at ?? null,
+          idempotency_key: result.idempotency_key,
+        });
+      } else {
+        skipped.push({
+          filePath: result.filePath || filePath,
+          reason: result.reason || 'skipped',
+          status: result.status,
+        });
+      }
+    }
+
+    return { updated, skipped };
+  }
+
+  async function recoverAbandonedCaptures(filePaths, { reason } = {}) {
+    if (!Array.isArray(filePaths) || filePaths.length === 0) {
+      const err = new Error('filePaths must be a non-empty array.');
+      err.statusCode = 400;
+      err.code = 'invalid_file_paths';
+      throw err;
+    }
+    const uniquePaths = Array.from(new Set(
+      filePaths.filter((p) => typeof p === 'string' && p.trim()).map((p) => p.trim())
+    ));
+    if (uniquePaths.length === 0 || uniquePaths.length > MAX_STATUS_BATCH) {
+      const err = new Error(`filePaths must contain 1..${MAX_STATUS_BATCH} valid paths.`);
+      err.statusCode = 400;
+      err.code = 'invalid_file_paths';
+      throw err;
+    }
+    const pinnedRoot = realpathSafe(currentOutputDir);
+    if (!pinnedRoot) {
+      return { recovered: [], skipped: uniquePaths.map((filePath) => ({ filePath, reason: 'not_found' })) };
+    }
+    const recovered = [];
+    const skipped = [];
+    for (const filePath of uniquePaths) {
+      if (realpathSafe(currentOutputDir) !== pinnedRoot) {
+        skipped.push({ filePath, reason: 'folder_changed' });
+        continue;
+      }
+      const candidate = resolveSafeCapturePath(pinnedRoot, filePath, { mustExist: false });
+      if (!candidate) {
+        skipped.push({ filePath, reason: 'invalid_path' });
+        continue;
+      }
+      const res = await recoverAbandonedClaim(pinnedRoot, filePath, { reason, now });
+      if (res.recovered) {
+        recovered.push({
+          filePath: res.filePath,
+          status: res.status,
+          failed_reason: res.failedReason,
+          idempotency_key: res.idempotencyKey,
+        });
+      } else {
+        skipped.push({ filePath: res.filePath || filePath, reason: res.reason || 'skipped', status: res.status });
+      }
+    }
+    return { recovered, skipped };
   }
 
   return {
@@ -619,7 +1023,11 @@ function createCaptureStore({ outputDir = resolveOutputDir(), now = () => new Da
     saveCapture,
     listCaptures: list,
     resolveCapture,
+    resolveCaptureVariant,
     deleteCapture,
+    deleteCaptureLocked,
+    updateCaptureStatus,
+    recoverAbandonedCaptures,
   };
 }
 

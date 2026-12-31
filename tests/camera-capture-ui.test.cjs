@@ -35,7 +35,7 @@ test('camera controls render from device capabilities and support software fallb
   assert.match(cameraJs, /renderSoftwareControlsList/);
   assert.match(cameraJs, /computeExportPlan/);
   assert.match(cameraJs, /computeQualityControlSplit/);
-  assert.match(cameraJs, /software_adjustments/);
+  assert.match(cameraJs, /softwareAdjustments/);
   assert.match(cameraJs, /zoom/);
   assert.match(cameraJs, /brightness/);
   assert.match(cameraJs, /focusDistance/);

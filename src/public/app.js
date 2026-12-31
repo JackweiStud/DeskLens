@@ -79,6 +79,7 @@
       if (el) el.hidden = true;
     });
     openPopoverId = null;
+    root.RecentHandler?.closeCopyPathMenu?.();
     syncPopoverExpandedAttributes();
   }
 
@@ -184,6 +185,9 @@
     if (id === 'penWidth') {
       positionPenWidthPopover();
       document.getElementById('penWidth')?.focus();
+    }
+    if (id === 'history') {
+      root.RecentHandler?.onHistoryOpen?.();
     }
     syncPopoverExpandedAttributes();
   }

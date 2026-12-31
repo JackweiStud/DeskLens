@@ -384,10 +384,14 @@ function createClientRuntime({ fetchImpl, getUserMediaImpl, sendBeaconImpl } = {
     addEventListener() {},
   };
 
+  const lifecycle = require('../src/lifecycle-gate.cjs').createLifecycleGate();
+  const storage = new Map();
   const sandbox = {
     window: null,
+    crypto: require('node:crypto'),
     document: fakeDocument,
     navigator: {
+      locks: { request: async (name, options, run) => run({ name }) },
       language: 'en-US',
       mediaDevices: {
         enumerateDevices: async () => [],
@@ -395,7 +399,11 @@ function createClientRuntime({ fetchImpl, getUserMediaImpl, sendBeaconImpl } = {
       },
       sendBeacon: sendBeaconImpl,
     },
-    localStorage: { getItem: () => null, setItem() {} },
+    localStorage: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key),
+    },
     devicePixelRatio: 1,
     Blob,
     URL: {
@@ -411,7 +419,14 @@ function createClientRuntime({ fetchImpl, getUserMediaImpl, sendBeaconImpl } = {
     AbortController,
     CustomEvent: class CustomEvent { constructor(type, opts) { this.type = type; this.detail = opts?.detail; } },
     Event: class Event { constructor(type) { this.type = type; } },
-    fetch: fetchImpl || (async () => { throw new Error('fetch not mocked'); }),
+    fetch: async (url, init) => {
+      if (url === '/api/lifecycle/lease') {
+        const data = await lifecycle.updateClientLease(JSON.parse(init.body));
+        return { ok: true, json: async () => data };
+      }
+      if (!fetchImpl) throw new Error('fetch not mocked');
+      return fetchImpl(url, init);
+    },
     setTimeout: (...args) => {
       const id = setTimeout(...args);
       if (id && typeof id.unref === 'function') id.unref();
@@ -749,7 +764,8 @@ test('generation cancellation stops late-resolving native start and WebRTC getUs
   let trackStopped = 0;
   const fakeTrack = {
     label: 'USB Camera',
-    stop() { trackStopped += 1; },
+    readyState: 'live',
+    stop() { this.readyState = 'ended'; trackStopped += 1; },
     addEventListener() {},
     removeEventListener() {},
   };
@@ -781,7 +797,8 @@ test('WebRTC lifecycle stops tracks on stop/disconnect, ignores stale callbacks,
   let trackStopped = 0;
   const fakeTrack = {
     label: 'Desk USB Camera',
-    stop() { trackStopped += 1; },
+    readyState: 'live',
+    stop() { this.readyState = 'ended'; trackStopped += 1; },
     getSettings: () => ({ width: 1920, height: 1080 }),
     getCapabilities: () => ({}),
     addEventListener(type, fn) { (trackListeners[type] ||= []).push(fn); },
@@ -940,7 +957,7 @@ async function cameraPage() {
     },
     getUserMediaImpl: async ({ video }) => {
       starts.push(video.deviceId.exact);
-      const track = { stop() {}, addEventListener() {}, getSettings: () => ({ deviceId: video.deviceId.exact }) };
+      const track = { readyState: 'live', stop() { this.readyState = 'ended'; }, addEventListener() {}, getSettings: () => ({ deviceId: video.deviceId.exact }) };
       return { getTracks: () => [track], getVideoTracks: () => [track] };
     },
   });
