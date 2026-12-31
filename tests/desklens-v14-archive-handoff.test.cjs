@@ -1289,9 +1289,13 @@ test('red-team item_51: MP4 export refuses swapped part, concurrent existing tar
     assert.ok(proc && partPath);
 
     if (scenario === 'different-part' || scenario === 'failed-new-part') {
-      // Replace partPath with a brand-new file (different inode) belonging to someone else
+      // Hold the original inode even across unlink; otherwise Linux can reuse it
+      // immediately and an ownership check based only on the old number can pass.
+      const originalPartInode = fs.lstatSync(partPath).ino;
       fs.unlinkSync(partPath);
       fs.writeFileSync(partPath, Buffer.from('unrelated-file-bytes'));
+      assert.notEqual(fs.lstatSync(partPath).ino, originalPartInode,
+        'the export must keep the original part inode pinned until cleanup');
     } else if (scenario === 'other-target') {
       fs.writeFileSync(vid.mp4Path, Buffer.from('previous-target-mp4'));
     } else if (scenario === 'same-inode-source') {

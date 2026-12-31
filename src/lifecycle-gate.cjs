@@ -592,22 +592,21 @@ function createLifecycleGate({
   async function runExportJob(job) {
     let createdPart = false;
     let published = false;
+    let partFd = null;
 
     try {
       const srcSha256 = await hashSource(job);
       checkSourcePath(job);
       const colorMatrix = await probeVp8ColorMatrix(job);
       checkSourcePath(job);
-      // Create exclusive non-symlink temp part file with 0o600 permissions inside realDateDir and pin its identity.
-      const fd = fs.openSync(job.partPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+      // Keep the exclusive file descriptor alive until publication/cleanup.
+      // Recording only dev/ino and immediately closing permits Linux to reuse the
+      // inode for a replacement pathname after unlink, falsely proving ownership.
+      partFd = fs.openSync(job.partPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
       createdPart = true;
-      try {
-        const createdStat = typeof fs.fstatSync === 'function' ? fs.fstatSync(fd) : fs.lstatSync(job.partPath);
-        job.partDev = createdStat.dev;
-        job.partIno = createdStat.ino;
-      } finally {
-        fs.closeSync(fd);
-      }
+      const createdStat = fs.fstatSync(partFd);
+      job.partDev = createdStat.dev;
+      job.partIno = createdStat.ino;
 
       checkCancellation(job);
 
@@ -744,6 +743,10 @@ function createLifecycleGate({
             fs.unlinkSync(job.partPath);
           } catch (_) {}
         }
+      }
+      // Release the pinned inode only after ownership checks and cleanup.
+      if (partFd !== null) {
+        try { fs.closeSync(partFd); } catch (_) {}
       }
       if (activeExport === job) {
         activeExport = null;
