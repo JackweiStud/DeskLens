@@ -4,13 +4,13 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
-function fixture({ permission, upload } = {}) {
+function fixture({ permission, upload, width = 640, height = 480 } = {}) {
   const calls = [], timers = new Set(), messages = [], saved = [];
   let time = 10, recorder;
   const track = () => ({ readyState: 'live', stop() { this.readyState = 'ended'; } });
-  const video = track(), audio = track(), tracks = [video];
-  const canvas = { width: 640, height: 480, captureStream: () => ({
-    getTracks: () => tracks, addTrack: t => tracks.push(t),
+  const video = { ...track(), contentHint: '' }, audio = track(), tracks = [video];
+  const canvas = { width, height, captureStream: () => ({
+    getTracks: () => tracks, getVideoTracks: () => [video], addTrack: t => tracks.push(t),
   }) };
   class Recorder {
     static isTypeSupported(mime) { return mime.startsWith('video/webm'); }
@@ -129,4 +129,21 @@ test('missing encoder data, microphone loss and frozen native preview never yiel
     assert.equal(f.saved.length, 0);
     assert.equal(f.timers.size, 0);
   }
+});
+
+test('display recording budgets actual pixel throughput; camera defaults and queue policy are unchanged', async () => {
+  for (const [width, height, bits] of [[1920,1080,2073600], [3840,2160,8294400], [7680,4320,12000000], [640,480,1000000]]) {
+    const f = fixture({ width, height });
+    f.camera.state.currentDeviceType = 'display';
+    await f.handler.start();
+    assert.equal(f.recorder.options.videoBitsPerSecond, bits);
+    assert.equal(f.video.contentHint, 'text');
+    f.handler.interrupt();
+  }
+  const camera = fixture({ width: 3840, height: 2160 });
+  camera.camera.state.currentDeviceType = 'webrtc';
+  await camera.handler.start();
+  assert.equal(camera.recorder.options.videoBitsPerSecond, undefined);
+  assert.equal(camera.video.contentHint, '');
+  camera.handler.interrupt();
 });

@@ -214,7 +214,17 @@
       stream.getTracks().forEach(track => s.tracks.add(track));
       if (audio) stream.addTrack(audio);
       for (const track of s.tracks) track.onended = () => fail(s);
-      const recorder = s.recorder = new root.MediaRecorder(stream, { mimeType });
+      const recorderOptions = { mimeType };
+      if (camera.currentDeviceType === 'display') {
+        // Keep spatial detail at the existing frame rate, scaling the encoder budget
+        // with the actual recording canvas, not the CSS viewport. The encoder itself
+        // still controls instantaneous bitrate; preserve the bounded write queue.
+        recorderOptions.videoBitsPerSecond = Math.round(Math.min(12000000,
+          Math.max(1000000, canvas.width * canvas.height * FPS * 0.05)));
+        const videoTrack = stream.getVideoTracks()[0];
+        if (videoTrack && 'contentHint' in videoTrack) videoTrack.contentHint = 'text';
+      }
+      const recorder = s.recorder = new root.MediaRecorder(stream, recorderOptions);
       const startPayload = {
         width: canvas.width,
         height: canvas.height,
