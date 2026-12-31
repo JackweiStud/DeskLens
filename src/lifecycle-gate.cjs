@@ -15,6 +15,7 @@ const DEFAULT_LEASE_TTL_MS = 15000;
 const DEFAULT_EXPORT_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_KILL_GRACE_MS = 1500;
 const MAX_TOMBSTONES = 10000;
+const VP8_COLOR_MATRICES = new Set(['bt709', 'bt470bg', 'smpte170m', 'smpte240m', 'bt2020nc', 'bt2020c']);
 const ORPHAN_MP4_PART_RE = /^\..+\.desklens-mp4-(\d+)-[0-9a-f-]{36}\.part$/i;
 const ACTIVE_LEASE_STATES = new Set(['reserving', 'connecting', 'live']);
 const ALLOWED_LEASE_SOURCES = new Set(['webrtc', 'display', 'native', 'synthetic', 'unknown']);
@@ -76,7 +77,13 @@ async function hashSource(job) {
   }
 }
 
-function buildMp4ExportArgs({ inputPath, outputPartPath }) {
+function buildMp4ExportArgs({ inputPath, outputPartPath, colorMatrix }) {
+  const pad = 'pad=ceil(iw/2)*2:ceil(ih/2)*2';
+  // Native VP8 decoding can replace the WebM container's declared matrix.
+  // Restore that declaration before any filter or encoder conversion, without
+  // resampling the YUV data. Unknown/unprobed inputs retain normal FFmpeg behavior.
+  const filter = VP8_COLOR_MATRICES.has(colorMatrix)
+    ? 'setparams=colorspace=' + colorMatrix + ',' + pad : pad;
   return [
     '-hide_banner',
     '-loglevel',
@@ -89,9 +96,11 @@ function buildMp4ExportArgs({ inputPath, outputPartPath }) {
     '-map',
     '0:a?',
     '-vf',
-    'pad=ceil(iw/2)*2:ceil(ih/2)*2',
+    filter,
     '-c:v',
     'libx264',
+    '-crf',
+    '18',
     '-pix_fmt',
     'yuv420p',
     '-movflags',
@@ -522,12 +531,72 @@ function createLifecycleGate({
     checkSourceStat(job, lstatSafe(job.srcPath));
   }
 
+  // Probe the container (not decoded frames), under the same exclusive export
+  // lease. It is optional on installs without ffprobe, bounded, and preemptible.
+  async function probeVp8ColorMatrix(job) {
+    checkCancellation(job);
+    const probeBinary = path.isAbsolute(ffmpegBinary)
+      ? path.join(path.dirname(ffmpegBinary), 'ffprobe') : 'ffprobe';
+    const proc = childProcess.spawn(probeBinary, [
+      '-v', 'error', '-probesize', '1048576', '-analyzeduration', '1000000',
+      '-select_streams', 'v:0', '-show_entries', 'stream=codec_name,pix_fmt,color_space',
+      '-of', 'json', job.srcPath,
+    ], { stdio: ['ignore', 'pipe', 'ignore'] });
+    job.proc = proc;
+    job.procExited = false;
+    let output = '';
+    let invalid = false;
+    const timer = setTimeout(() => {
+      invalid = true;
+      terminateExportProc(job);
+    }, 2500);
+    try {
+      const code = await new Promise(resolve => {
+        let settled = false;
+        const done = code => {
+          if (settled) return;
+          settled = true;
+          job.procExited = true;
+          resolve(code);
+        };
+        proc.stdout.on('data', chunk => {
+          if (invalid) return;
+          output += chunk.toString('utf8');
+          if (output.length > 8192) {
+            invalid = true;
+            terminateExportProc(job);
+          }
+        });
+        proc.on('error', () => {
+          invalid = true;
+          if (!proc.pid) done(null);
+        });
+        proc.on('close', done);
+      });
+      checkCancellation(job);
+      if (invalid || code !== 0) return null;
+      try {
+        const stream = JSON.parse(output).streams?.[0];
+        return stream?.codec_name === 'vp8' && stream.pix_fmt === 'yuv420p'
+          && VP8_COLOR_MATRICES.has(stream.color_space) ? stream.color_space : null;
+      } catch (_) { return null; }
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(job.killTimer);
+      job.killTimer = null;
+      job.proc = null;
+      job.procExited = false;
+    }
+  }
+
   async function runExportJob(job) {
     let createdPart = false;
     let published = false;
 
     try {
       const srcSha256 = await hashSource(job);
+      checkSourcePath(job);
+      const colorMatrix = await probeVp8ColorMatrix(job);
       checkSourcePath(job);
       // Create exclusive non-symlink temp part file with 0o600 permissions inside realDateDir and pin its identity.
       const fd = fs.openSync(job.partPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
@@ -545,6 +614,7 @@ function createLifecycleGate({
       const args = buildMp4ExportArgs({
         inputPath: job.srcPath,
         outputPartPath: job.partPath,
+        colorMatrix,
       });
 
       const proc = spawn(ffmpegBinary, args, {

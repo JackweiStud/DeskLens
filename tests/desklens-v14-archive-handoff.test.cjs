@@ -44,7 +44,7 @@ function hasFfmpegAndFfprobe() {
   return r1.status === 0 && r2.status === 0;
 }
 
-function generateSyntheticWebm(outputPath, { width = 320, height = 240, withAudio = false, durationSec = 0.4 } = {}) {
+function generateSyntheticWebm(outputPath, { width = 320, height = 240, withAudio = false, durationSec = 0.4, colorMatrix } = {}) {
   const args = [
     '-hide_banner', '-loglevel', 'error', '-y',
     '-f', 'lavfi', '-i', `testsrc=duration=${durationSec}:size=${width}x${height}:rate=10`,
@@ -52,6 +52,7 @@ function generateSyntheticWebm(outputPath, { width = 320, height = 240, withAudi
   if (withAudio) {
     args.push('-f', 'lavfi', '-i', `sine=frequency=440:duration=${durationSec}`);
   }
+  if (colorMatrix) args.push('-vf', 'scale=out_color_matrix=' + colorMatrix + ',format=yuv420p', '-colorspace', colorMatrix);
   args.push('-c:v', 'libvpx', '-b:v', '200k');
   if (withAudio) {
     args.push('-c:a', 'libopus');
@@ -179,14 +180,14 @@ test('real FFmpeg exports audio, silent, and odd-dimension WebM to decodable MP4
   fs.mkdirSync(path.join(root, dateDir), { recursive: true });
 
   const cases = [
-    { name: makeFakeRecordingName('20261230-100001', '1'.repeat(32)), width: 320, height: 240, withAudio: true },
+    { name: makeFakeRecordingName('20261230-100001', '1'.repeat(32)), width: 320, height: 240, withAudio: true, colorMatrix: 'bt709' },
     { name: makeFakeRecordingName('20261230-100002', '2'.repeat(32)), width: 320, height: 240, withAudio: false },
     { name: makeFakeRecordingName('20261230-100003', '3'.repeat(32)), width: 321, height: 241, withAudio: false },
   ];
 
   for (const c of cases) {
     const webmPath = path.join(root, dateDir, c.name);
-    generateSyntheticWebm(webmPath, { width: c.width, height: c.height, withAudio: c.withAudio });
+    generateSyntheticWebm(webmPath, { width: c.width, height: c.height, withAudio: c.withAudio, colorMatrix: c.colorMatrix });
     const baseName = path.parse(c.name).name;
     fs.writeFileSync(
       path.join(root, dateDir, `${baseName}.json`),
@@ -231,6 +232,10 @@ test('real FFmpeg exports audio, silent, and odd-dimension WebM to decodable MP4
     assert.ok(vStream, 'MP4 must contain video stream');
     assert.equal(vStream.codec_name, 'h264');
     assert.equal(vStream.pix_fmt, 'yuv420p');
+    if (c.colorMatrix) {
+      assert.equal(probeMedia(webmPath).streams[0].color_space, c.colorMatrix);
+      assert.equal(vStream.color_space, c.colorMatrix);
+    }
     assert.equal(vStream.width % 2, 0, 'MP4 width must be even');
     assert.equal(vStream.height % 2, 0, 'MP4 height must be even');
     if (c.width === 321) {
@@ -318,6 +323,9 @@ test('MP4 export guards: concurrency 409, ENOENT 503, timeout SIGTERM->SIGKILL, 
   assert.ok(args.includes('0:v:0') && args.includes('0:a?'));
   assert.ok(args.includes('pad=ceil(iw/2)*2:ceil(ih/2)*2'));
   assert.ok(args.includes('libx264') && args.includes('yuv420p'));
+  assert.equal(args[args.indexOf('-crf')+1], '18');
+  const tagged = buildMp4ExportArgs({inputPath: '/in.webm', outputPartPath: '/out.part', colorMatrix: 'bt709'});
+  assert.equal(tagged[tagged.indexOf('-vf')+1], 'setparams=colorspace=bt709,pad=ceil(iw/2)*2:ceil(ih/2)*2');
   assert.ok(args.includes('+faststart') && args.includes('aac') && args.includes('-f') && args.includes('mp4'));
 
   // 1. Missing ffmpeg -> 503 and no stray .part

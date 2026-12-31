@@ -469,12 +469,14 @@ function createDisplayTestHarness({
           const canvasTrack = {
             kind: 'video',
             readyState: 'live',
+            contentHint: '',
             stop() { this.readyState = 'ended'; },
           };
           const tracks = [canvasTrack];
           return {
             canvas: node,
             getTracks: () => tracks,
+            getVideoTracks: () => [canvasTrack],
             addTrack: (t) => tracks.push(t),
           };
         };
@@ -1047,6 +1049,8 @@ test('recording locks source switching, supports all 3 modes & EN/ZH, saves clea
   await waitForState(() => rt.el('recordControls').dataset.phase === 'recording', 'recording start acknowledgement');
   assert.equal(rt.el('recordControls').dataset.phase, 'recording');
   assert.equal(rt.sandbox.RecordingHandler.isActive(), true);
+  assert.equal(rt.activeRecorder.options.videoBitsPerSecond, 1000000);
+  assert.equal(rt.activeRecorder.stream.getVideoTracks()[0].contentHint, 'text');
   assert.equal(gumCalls, 0, 'microphone must stay off by default');
   assert.equal(rt.el('deviceSelect').disabled, true);
   assert.equal(rt.el('deviceSelectorBtn').classList.contains('is-locked'), true);
